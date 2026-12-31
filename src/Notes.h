@@ -18,4 +18,8 @@ namespace Notes
     std::vector<Note> All();
     void              Add(RE::FormID a_world, const RE::NiPoint3& a_at, int a_kind);
     void              Remove(std::uint32_t a_id);
+
+    // markers of the game the player has crossed out, or taken the line off (by their references)
+    std::unordered_map<RE::FormID, bool> Crossed();
+    void                                 Cross(RE::FormID a_marker, std::optional<bool> a_on);  // none: as the game has it
 }

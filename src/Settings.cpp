@@ -16,9 +16,9 @@ namespace Settings
         void Each(V& v, F&& f)
         {
             f("Enabled", v.enabled), f("KeepLoaded", v.keepLoaded), f("ShowProgress", v.showBar), f("Language", v.language), f("DebugLog", v.debugLog);
-            f("IconSize", v.iconSize), f("IconOpacity", v.iconOpacity), f("IconSameSize", v.sameSize), f("OtherLands", v.otherLands), f("TravelBetweenWorlds", v.travelWorlds), f("ArrowSize", v.arrowSize), f("TownNames", v.names), f("Undiscovered", v.heard), f("UnknownPlaces", v.unknown), f("Quests", v.quests), f("Legend", v.legend), f("LegendIcons", v.legendLook), f("HiddenKinds", v.hidden[0]), f("HiddenKinds2", v.hidden[1]), f("HiddenKinds3", v.hidden[2]), f("HiddenKinds4", v.hidden[3]);
+            f("IconSize", v.iconSize), f("IconOpacity", v.iconOpacity), f("IconSameSize", v.sameSize), f("OtherLands", v.otherLands), f("TravelBetweenWorlds", v.travelWorlds), f("ArrowSize", v.arrowSize), f("TownNames", v.names), f("Undiscovered", v.heard), f("UnknownPlaces", v.unknown), f("Quests", v.quests), f("CrossOutCleared", v.strike), f("Legend", v.legend), f("LegendIcons", v.legendLook), f("HiddenKinds", v.hidden[0]), f("HiddenKinds2", v.hidden[1]), f("HiddenKinds3", v.hidden[2]), f("HiddenKinds4", v.hidden[3]);
             f("RememberView", v.remember), f("RememberPlace", v.place), f("Tilt", v.tilt), f("Range", v.range), f("TurnSpeed", v.turnSpeed), f("InvertX", v.invertX), f("InvertY", v.invertY), f("MiscShown", v.miscShown);
-            f("Smooth", v.smooth), f("FollowSun", v.followSun), f("Shadows", v.shadows), f("Roads", v.roads), f("RoadsShown", v.roadsShown), f("Trees", v.trees), f("Bushes", v.plants), f("Water", v.water), f("SeaAround", v.sea), f("Materials", v.materials);
+            f("Smooth", v.smooth), f("FollowSun", v.followSun), f("Shadows", v.shadows), f("Roads", v.roads), f("RoadsShown", v.roadsShown), f("Trees", v.trees), f("Bushes", v.plants), f("Water", v.water), f("SeaAround", v.sea), f("Materials", v.materials), f("Colours", v.colours), f("Moods", v.moods), f("Weather", v.weather), f("WeatherVisible", v.weatherMuch), f("Clouds", v.clouds), f("Mist", v.mist), f("RainAndSnow", v.rain), f("WaterTint", v.waterTint), f("WaterOwnColour", v.waterOwn);
         }
 
         std::filesystem::path PathOf(const char* a_name) { return std::filesystem::path("Data/SKSE/Plugins") / a_name; }
@@ -56,8 +56,8 @@ namespace Settings
             });
             const auto within = [](float& v, float a, float b, float d) { v = std::isfinite(v) ? std::clamp(v, a, b) : d; };
             within(a_out.iconSize, 0.5f, 2.5f, 1.0f), within(a_out.iconOpacity, 0.1f, 1.0f, 1.0f), within(a_out.arrowSize, 0.5f, 2.5f, 1.0f), within(a_out.tilt, 20.0f, 90.0f, 60.0f), within(a_out.range, 1000.0f, 400000.0f, 40000.0f);
-            a_out.unknown = std::clamp(a_out.unknown, 0, 3), a_out.otherLands = std::clamp(a_out.otherLands, 0, 2), a_out.legendLook = std::clamp(a_out.legendLook, 0, 1);
-            within(a_out.turnSpeed, 0.2f, 3.0f, 1.0f), within(a_out.shadows, 0.0f, 1.5f, 1.0f), within(a_out.roads, 0.0f, 3.0f, 1.0f);
+            a_out.unknown = std::clamp(a_out.unknown, 0, 3), a_out.otherLands = std::clamp(a_out.otherLands, 0, 2), a_out.legendLook = std::clamp(a_out.legendLook, 0, 1), a_out.waterTint = std::clamp(a_out.waterTint, 0, 7), a_out.waterOwn = std::clamp(a_out.waterOwn, 0, 0xFFFFFF);
+            within(a_out.turnSpeed, 0.2f, 3.0f, 1.0f), within(a_out.shadows, 0.0f, 1.5f, 1.5f), within(a_out.roads, 0.0f, 3.0f, 1.0f), within(a_out.colours, 0.0f, 1.0f, 1.0f), within(a_out.weatherMuch, 0.2f, 1.5f, 1.5f);
         }
 
         void ApplyLog() { spdlog::default_logger()->set_level(values.debugLog ? spdlog::level::info : spdlog::level::warn); }
@@ -123,10 +123,10 @@ namespace Settings
         auto&      v = values;
         switch (a_page) {
         case Page::kGeneral: v.enabled = d.enabled, v.keepLoaded = d.keepLoaded, v.showBar = d.showBar, v.debugLog = d.debugLog; break;
-        case Page::kMarkers: v.iconSize = d.iconSize, v.iconOpacity = d.iconOpacity, v.sameSize = d.sameSize, v.arrowSize = d.arrowSize, v.names = d.names, v.heard = d.heard, v.unknown = d.unknown, v.quests = d.quests, v.legend = d.legend, v.legendLook = d.legendLook, v.hidden = d.hidden; break;
+        case Page::kMarkers: v.iconSize = d.iconSize, v.iconOpacity = d.iconOpacity, v.sameSize = d.sameSize, v.arrowSize = d.arrowSize, v.names = d.names, v.heard = d.heard, v.unknown = d.unknown, v.quests = d.quests, v.strike = d.strike, v.legend = d.legend, v.legendLook = d.legendLook, v.hidden = d.hidden; break;
         case Page::kView: v.remember = d.remember, v.place = d.place, v.tilt = d.tilt, v.range = d.range, v.turnSpeed = d.turnSpeed, v.invertX = d.invertX, v.invertY = d.invertY; break;
         case Page::kWorlds: v.otherLands = d.otherLands, v.travelWorlds = d.travelWorlds, v.sea = d.sea; break;
-        case Page::kPicture: v.smooth = d.smooth, v.followSun = d.followSun, v.shadows = d.shadows, v.roads = d.roads, v.roadsShown = d.roadsShown, v.trees = d.trees, v.plants = d.plants, v.water = d.water, v.materials = d.materials; break;
+        case Page::kPicture: v.smooth = d.smooth, v.followSun = d.followSun, v.shadows = d.shadows, v.roads = d.roads, v.roadsShown = d.roadsShown, v.trees = d.trees, v.plants = d.plants, v.water = d.water, v.materials = d.materials, v.colours = d.colours, v.moods = d.moods, v.weather = d.weather, v.weatherMuch = d.weatherMuch, v.clouds = d.clouds, v.mist = d.mist, v.rain = d.rain, v.waterTint = d.waterTint, v.waterOwn = d.waterOwn; break;
         }
         Save();
     }

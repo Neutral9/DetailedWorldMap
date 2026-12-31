@@ -16,7 +16,7 @@ namespace Shapes
     struct Mesh { std::vector<float> v; std::vector<u32> i; };
 
     // a shape of a model. leaf: 1 its picture is of leaves, 2 it grows, 4 it hangs; tint: its material, of leaves (material << 4 | tint)
-    struct Part { std::vector<float> v; std::vector<u32> i; int kind = 0, tint = 0, leaf = 0; float radius = 0, c[3]{}; bool kept = false; };
+    struct Part { std::string tex; std::vector<float> v; std::vector<u32> i; int kind = 0, tint = 0, leaf = 0; float radius = 0, c[3]{}; bool kept = false; };
     struct Model { std::string path; std::map<std::string, std::string> swaps; std::vector<Part> parts; float whole = 0; };
 
     bool Has(const std::string& a_text, std::initializer_list<const char*> a_words);

@@ -8,6 +8,7 @@
 #include "WorldMap.h"
 
 #include <fstream>
+#include <sstream>
 #include <thread>
 
 namespace Making
@@ -106,10 +107,34 @@ namespace Making
                 if (name.size() > 4) archive(name.substr(0, name.size() - 4) + ".bsa");
             }
             source.data = root;
-            targets.push_back({ { std::begin(Builder::kParts), std::end(Builder::kParts) }, Folder() / "All" });
-            for (const auto& p : Builder::kParts) lands.push_back({ p, {}, {}, false, {}, true, false, 0, static_cast<int>(lands.size()) });
             const auto find = [&](const Builder::Piece& p) { return data->LookupForm<RE::TESWorldSpace>(p.form, p.plugin); };
-            for (auto& l : Lands::Read(root / "SKSE/Plugins/DetailedWorldMap/Lands", [](const std::string& a_text) { logger::warn("lands: {}", a_text); })) {
+            auto       told = Lands::Read(root / "SKSE/Plugins/DetailedWorldMap/Lands", [](const std::string& a_text) { logger::warn("lands: {}", a_text); });
+            // those that go by another mod: out without it, else first
+            std::erase_if(told, [&](const Lands::Land& l) {
+                if (l.with.empty()) return false;
+                std::istringstream list(l.with);
+                for (std::string name; std::getline(list, name, '|');) {
+                    name.erase(0, name.find_first_not_of(' ')), name.erase(name.find_last_not_of(' ') + 1);
+                    const auto file = name.empty() ? nullptr : data->LookupModByName(name);
+                    if (file && file->GetCompileIndex() != 0xFF) return false;
+                }
+                return true;
+            });
+            std::ranges::stable_partition(told, [](const Lands::Land& l) { return !l.with.empty(); });
+            std::vector<Builder::Piece> parts(std::begin(Builder::kParts), std::end(Builder::kParts));
+            for (auto& p : parts) {  // the game's own worlds, where a mod has made more of one, or needs its place
+                const auto form = find(p);
+                const auto it = form ? std::ranges::find_if(told, [&](const Lands::Land& l) { return !l.with.empty() && !l.alone && find(l.piece) == form; }) : told.end();
+                if (it == told.end()) continue;
+                const auto dz = p.dz;
+                const auto over = p.over, group = p.group;
+                logger::info("lands: {:06X} as {} has it", p.form, it->mod);
+                p = it->piece, p.over = over, p.group = group ? group : 1;  // (a sheet of its own, not one with Skyrim's)
+                if (std::isnan(p.dz)) p.dz = dz;
+            }
+            targets.push_back({ parts, Folder() / "All" });
+            for (const auto& p : parts) lands.push_back({ p, {}, {}, false, {}, true, false, 0, static_cast<int>(lands.size()) });
+            for (auto& l : told) {
                 const auto form = find(l.piece);
                 if (!form || std::ranges::any_of(lands, [&](const Land& o) { return find(o.piece) == form; })) continue;  // (the mod is not there; told of twice)
                 if (std::isnan(l.piece.dz)) {

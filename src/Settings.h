@@ -13,8 +13,9 @@ namespace Settings
 
         float iconSize = 1.0f, iconOpacity = 1.0f, arrowSize = 1.0f;
         bool  sameSize = true;     // the icons, however far one is zoomed
-        int   otherLands = 1;      // 0 only the one the character is in, as the game has it; 1 all of them on one map; 2 one at a time, whichever is chosen
+        int   otherLands = 2;      // 0 only the one the character is in, as the game has it; 1 all of them on one map; 2 one at a time, whichever is chosen
         bool  travelWorlds = true; // fast travel from one world to another
+        bool  strike = true;       // a line through the places that are cleared
         bool  names = false, heard = true, quests = true;
         int   unknown = 1;         // places the game does not tell of yet: 0 none, 1 the other lands' chief ones, 2 all of theirs, 3 Skyrim's too
         bool  legend = true;       // the strip of the markers' kinds
@@ -32,7 +33,12 @@ namespace Settings
 
         bool  sea = true;          // poured round the lands
         bool  smooth = true, followSun = true, trees = true, plants = true, water = true, materials = true, roadsShown = false;
-        float shadows = 1.0f, roads = 1.0f;
+        float shadows = 1.5f, roads = 1.0f;
+        float colours = 1.0f;      // how much of the textures' own there is, 0: one sepia
+        bool  moods = true;        // some worlds in a light of their own
+        bool  weather = true, clouds = true, mist = true, rain = true;  // over the picture; rain: snow too
+        float weatherMuch = 1.5f;  // how clearly
+        int   waterTint = 0, waterOwn = 0x2A5A78;  // 0 as it is drawn, 1 .. 6 a colour (Tint), 7 the player's own (RRGGBB)
     };
 
     Values& Get();

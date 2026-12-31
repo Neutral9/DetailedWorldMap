@@ -13,6 +13,7 @@ namespace Lands
         std::string    mod;            // whose it is: the file's name
         std::string    name, ru;       // instead of the world's own; ru: in Russian
         bool           minor = false;  // a small realm: its name is written smaller
+        std::string    with;           // only while one of these plugins is there (| between them), and then instead of what else is told of this world
         bool           alone = false;  // a realm of its own: a map by itself, while one is in it
     };
 

@@ -266,7 +266,71 @@ Bytes Lz4(const u8* s, size_t n, size_t want) { if (n < 7) return {};
     return o;
 }
 
+        // one block of such a frame into its own room, till that is full. How much came; 0: broken
+        std::size_t Unblock(const u8* p, std::size_t a_n, u8* a_to, std::size_t a_room)
+        {
+            const u8*   e = p + a_n;
+            std::size_t n = 0;
+            while (p < e && n < a_room) {
+                const u8    t = *p++;
+                std::size_t l = t >> 4;
+                if (l == 15) for (u8 x = 255; x == 255 && p < e;) l += x = *p++;
+                if (l > static_cast<std::size_t>(e - p)) return 0;
+                std::memcpy(a_to + n, p, std::min(l, a_room - n));
+                n += std::min(l, a_room - n), p += l;
+                if (e - p < 2 || n >= a_room) break;
+                const std::size_t d = p[0] | p[1] << 8;
+                p += 2;
+                std::size_t m = t & 15;
+                if (m == 15) for (u8 x = 255; x == 255 && p < e;) m += x = *p++;
+                m = std::min(m + 4, a_room - n);
+                if (d == 0 || d > n) return 0;
+                for (const u8* from = a_to + n - d; m; --m) a_to[n++] = *from++;
+            }
+            return n;
+        }
 
+        // a frame's first and last bytes, without the rest where its blocks do not lean on one another
+        bool FrameEnds(const u8* s, std::size_t n, std::size_t a_whole, std::size_t a_first, std::size_t a_last, Bytes& a_head, Bytes& a_tail)
+        {
+            if (n < 15) return false;
+            a_first = std::min(a_first, a_whole), a_last = std::min(a_last, a_whole);
+            const std::size_t most = std::size_t{ 1 } << (8 + 2 * std::clamp(s[5] >> 4 & 7, 4, 7));
+            if (!(s[4] & 32)) {
+                const auto all = Lz4(s, n, a_whole);
+                if (all.size() < a_whole) return false;
+                a_head.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(a_first)), a_tail.assign(all.end() - static_cast<std::ptrdiff_t>(a_last), all.end());
+                return true;
+            }
+            std::vector<std::pair<std::size_t, u32>> blocks;
+            for (std::size_t i = 7 + ((s[4] & 8) ? 8 : 0); i + 4 <= n;) {
+                u32 k;
+                std::memcpy(&k, s + i, 4);
+                i += 4;
+                if (!k) break;
+                if ((k & 0x7FFFFFFF) > n - i) return false;
+                blocks.emplace_back(i, k);
+                i += (k & 0x7FFFFFFF) + ((s[4] & 16) ? 4 : 0);
+            }
+            if (blocks.empty()) return false;
+            const auto open = [&](std::size_t b, std::size_t room, Bytes& to) {
+                to.resize(room);
+                const auto [at, k] = blocks[b];
+                if (k >> 31) { to.resize(std::min<std::size_t>(room, k & 0x7FFFFFFF)), std::memcpy(to.data(), s + at, to.size()); return true; }
+                const auto got = Unblock(s + at, k, to.data(), room);
+                to.resize(got);
+                return got > 0;
+            };
+            if (!open(0, std::min(a_first, most), a_head)) return false;
+            a_tail.clear();
+            for (std::size_t b = blocks.size(); b-- > 0 && a_tail.size() < a_last;) {
+                Bytes one;
+                if (!open(b, most, one)) return false;
+                a_tail.insert(a_tail.begin(), one.begin(), one.end());
+            }
+            if (a_tail.size() > a_last) a_tail.erase(a_tail.begin(), a_tail.end() - static_cast<std::ptrdiff_t>(a_last));
+            return true;
+        }
     }
 
     Meshes::Meshes(const std::vector<std::filesystem::path>& a_archives, std::filesystem::path a_data) :
@@ -309,7 +373,7 @@ Bytes Lz4(const u8* s, size_t n, size_t want) { if (n < 7) return {};
             if (!z) return;
             auto key = Low(dir + "\\" + std::string(reinterpret_cast<const char*>(p), static_cast<std::size_t>(z - p)));
             p = z + 1;
-            if (key.ends_with(".nif") || key.ends_with(".swf")) files[std::move(key)] = entry;
+            if (key.ends_with(".nif") || key.ends_with(".swf") || (key.ends_with(".dds") && !key.ends_with("_n.dds"))) files[std::move(key)] = entry;
         }
         archives.push_back(std::move(f));
     }
@@ -354,5 +418,39 @@ Bytes Lz4(const u8* s, size_t n, size_t want) { if (n < 7) return {};
             a_out.assign(f.data + at, f.data + at + n);
         }
         return !a_out.empty();
+    }
+
+    bool Meshes::Ends(const std::string& a_file, std::size_t a_first, std::size_t a_last, Bytes& a_head, Bytes& a_tail) const
+    {
+        if (!data.empty()) {
+            std::ifstream f(data / a_file, std::ios::binary);
+            if (f) {
+                f.seekg(0, std::ios::end);
+                const auto n = static_cast<std::size_t>(std::max<std::streamoff>(f.tellg(), 0));
+                a_head.resize(std::min(a_first, n)), a_tail.resize(std::min(a_last, n));
+                f.seekg(0);
+                f.read(reinterpret_cast<char*>(a_head.data()), static_cast<std::streamsize>(a_head.size()));
+                f.seekg(static_cast<std::streamoff>(n - a_tail.size()));
+                if (n && f.read(reinterpret_cast<char*>(a_tail.data()), static_cast<std::streamsize>(a_tail.size()))) return true;
+            }
+        }
+        const auto it = files.find(a_file);
+        if (it == files.end()) return false;
+        const auto& e = it->second;
+        const auto& f = *archives[e.archive];
+        std::size_t n = e.size & 0x3FFFFFFF, at = e.at;
+        if (at > f.size || n > f.size - at || n < 5) return false;
+        if (e.flags & 0x100) {
+            const std::size_t skip = 1ull + f.data[at];
+            if (skip + 4 > n) return false;
+            at += skip, n -= skip;
+        }
+        if (((e.flags & 4) != 0) != ((e.size & 0x40000000) != 0)) {
+            u32 whole;
+            std::memcpy(&whole, f.data + at, 4);
+            return whole <= (256u << 20) && FrameEnds(f.data + at + 4, n - 4, whole, a_first, a_last, a_head, a_tail);
+        }
+        a_head.assign(f.data + at, f.data + at + std::min(a_first, n)), a_tail.assign(f.data + at + n - std::min(a_last, n), f.data + at + n);
+        return true;
     }
 }

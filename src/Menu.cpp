@@ -109,6 +109,7 @@ namespace Menu
             auto& v = Settings::Get();
             ImGui::SeparatorText(T(S::SecShown));
             Check(S::Quests, v.quests);
+            Check(S::Strike, v.strike), Tip(S::StrikeTip);
             Check(S::Names, v.names), Tip(S::NamesTip);
             Check(S::Legend, v.legend), Tip(S::LegendTip);
             {
@@ -208,10 +209,31 @@ namespace Menu
             ImGui::SeparatorText(T(S::SecLight));
             Check(S::FollowSun, v.followSun), Tip(S::FollowSunTip);
             Slider(S::Shadows, v.shadows, 0.0f, 1.5f, "%.2f");
+            Head(S::Weather);
+            Check(S::Weather, v.weather), Tip(S::WeatherTip);
+            ImGui::BeginDisabled(!v.weather);
+            Slider(S::WeatherMuch, v.weatherMuch, 0.2f, 1.5f, "%.2f");
+            Check(S::Clouds, v.clouds);
+            Check(S::Mist, v.mist);
+            Check(S::Rain, v.rain);
+            ImGui::EndDisabled();
             Head(S::SecDrawn);
+            Slider(S::Colours, v.colours, 0.0f, 1.0f, "%.2f"), Tip(S::ColoursTip);
+            Check(S::Moods, v.moods), Tip(S::MoodsTip);
             Check(S::Trees, v.trees);
             Check(S::Plants, v.plants);
             Check(S::Water, v.water);
+            {
+                const char* const ways[]{ T(S::TintNone), T(S::TintBlue), T(S::TintSky), T(S::TintTurquoise), T(S::TintGreen), T(S::TintSteel), T(S::TintInk), T(S::TintOwn) };
+                if (ImGui::Combo(L(S::WaterTint).c_str(), &v.waterTint, ways, 8)) Settings::Save();
+                Tip(S::WaterTintTip);
+                if (v.waterTint == 7) {
+                    float own[3]{ static_cast<float>(v.waterOwn >> 16 & 255) / 255.0f, static_cast<float>(v.waterOwn >> 8 & 255) / 255.0f, static_cast<float>(v.waterOwn & 255) / 255.0f };
+                    const auto part = [&](int k) { return static_cast<int>(std::clamp(own[k], 0.0f, 1.0f) * 255.0f + 0.5f); };
+                    if (ImGui::ColorEdit3(L(S::TintOwn).c_str(), own)) v.waterOwn = part(0) << 16 | part(1) << 8 | part(2);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) Settings::Save();
+                }
+            }
             Check(S::RoadsShown, v.roadsShown), Tip(S::RoadsShownTip);
             ImGui::BeginDisabled(!v.roadsShown);
             Slider(S::Roads, v.roads, 1.0f, 3.0f, "%.2f");

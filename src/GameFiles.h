@@ -42,6 +42,7 @@ namespace GameFiles
         Meshes(const std::vector<std::filesystem::path>& a_archives, std::filesystem::path a_data);
         bool        Load(const std::string& a_model, Bytes& a_out) const;  // a_model: as a plugin names it, in lower case
         bool        Read(const std::string& a_file, Bytes& a_out) const;   // any file of the archives, by its whole path
+        bool        Ends(const std::string& a_file, std::size_t a_first, std::size_t a_last, Bytes& a_head, Bytes& a_tail) const;  // the first and last bytes of any file, loose or not
         std::size_t Count() const { return files.size(); }
 
     private:

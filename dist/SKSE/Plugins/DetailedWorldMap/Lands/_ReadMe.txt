@@ -16,3 +16,6 @@ Floor  = 1                   0: flat bare land round it is left out
 Up     = -14000              raised by so much; else its sea is made level with Skyrim's
 Round  = 9                   its corners rounded, over so many cells
 Fade   = 3                   its rim gone into the sea, over so many cells
+Rough  = 1                   0: land no mod has worked on, with nothing on it, is left out
+Mood   = 544275, 0.85        the light it lies in: a colour (808080: as it is), how much of it (0..1)
+With   = A.esp | B.esp       only while one of these plugins is there, and then instead of what else is told of this world

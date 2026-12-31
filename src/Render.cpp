@@ -2,6 +2,7 @@
 #include "Builder.h"
 
 #include "Shader.h"
+#include "Sky.h"
 #include "World.h"
 
 #include <map>
@@ -42,6 +43,7 @@ namespace Render
         };
 
         bool SameWay(const View& a, const View& b) { return a.yaw == b.yaw && a.tilt == b.tilt; }
+        bool Close(const View& a, const View& b) { return std::abs(a.range / b.range - 1.0f) < 1.0e-5f; }  // the same to a hundredth of a pixel
         bool SameSize(const View& a, const View& b) { return std::abs(a.Scale() / b.Scale() - 1.0f) < 1.0e-4f; }
 
         // ---- a world on the GPU, and what of it is needed to choose from
@@ -64,6 +66,8 @@ namespace Render
         {
             std::vector<Fit>                 fits;  // by the model
             float                            far_ = 0.0f;  // the farthest a cell's things reach
+            std::vector<std::array<float, 4>> blocks;       // of 8 x 8 cells: a ball round all that stands in them (no size: nothing does)
+            float                            lowest = 0.0f, highest = 0.0f;  // the cells' heights
             std::size_t                      bytes[4]{}, shared = 0;  // models, land, files, the game's memory
             std::uint32_t                    id = 0;
             int                              x = 0, y = 0, wide = 0, high = 0;
@@ -77,7 +81,9 @@ namespace Render
             std::vector<std::array<float, 4>>  bounds;
             ComPtr<ID3D11Buffer>             roads;
             UINT                             roadCorners = 0;
-            ComPtr<ID3D11ShaderResourceView> land[World::kLevels][2], snow, rim;
+            ComPtr<ID3D11ShaderResourceView> land[World::kLevels][2], snow, rim, hues, mood;
+            std::vector<std::uint8_t>        moods;  // a cell's, RGBA
+            float                            air[4]{};  // its mood, if it is one land alone
 
             float Ground(float a_x, float a_y) const
             {
@@ -129,6 +135,7 @@ namespace Render
             std::uint32_t                        id = 0;
             float                                box[4]{};
             std::vector<std::shared_ptr<Loaded>> lands;
+            ComPtr<ID3D11ShaderResourceView>     low, moods;  // for the weather, a cell each: the lowest ground round it and how much land there is; its mood
             std::map<std::array<float, 3>, float> stands;  // main thread: what Stand has answered
 
             const Loaded* Of(float a_x, float a_y) const
@@ -260,7 +267,7 @@ namespace Render
         {
             std::uint32_t world = 0;  // 0: nothing yet
             bool          trees = false, plants = false;
-            float         dir[3]{}, x[4]{}, y[4]{}, z[4]{}, half = 0.0f, u = 0.0f, v = 0.0f, low = 0.0f, high = 0.0f;
+            float         dir[3]{}, x[4]{}, y[4]{}, z[4]{}, half = 0.0f, reach = 0.0f, u = 0.0f, v = 0.0f, low = 0.0f, high = 0.0f;
         };
         constexpr UINT kSunSize = 4096;
 
@@ -271,11 +278,12 @@ namespace Render
             Look                    look;
             float                   rows[3][4]{};
             float                   depth = 0.0f;  // the depth a world unit
+            float                   fine = 1.0f;   // (on a screen of more lines than 1080 no more than there: px of those)
         };
         struct Chosen
         {
             List                      things, shadows;
-            bool                      drawSun = false;
+            float                     ms = 0.0f, low = 0.0f, high = 0.0f;  // what choosing took; the heights of what is there
             Sun                       sun;
             std::vector<std::vector<std::int32_t>> cells;  // by the land
             Order                     order;
@@ -285,23 +293,85 @@ namespace Render
         std::condition_variable chooseWake, chooseDone;
         std::optional<Order>    asked;
         std::optional<Chosen>   chosen;
-        Sun                     lastSun;  // chooser's: what the map holds once the order is drawn
+
+        // what throws shadows is chosen on another thread: no picture waits for that
+        struct Cast
+        {
+            std::shared_ptr<Scene> world;
+            Sun                    sun;
+            List                   list;
+            float                  ms = 0.0f;
+        };
+        std::mutex              castLock;
+        std::condition_variable castWake, castDone;
+        std::optional<Cast>     castAsked, castChosen;
 
         // with these rows of a projection, px a world unit: what is seen and not too small, each as fine as its size asks for
-        void Pick(const Loaded& w, const float (&r0)[4], const float (&r1)[4], float a_scale, bool a_sun, unsigned a_kinds, std::uint32_t a_land, List& a_out)
+        struct Edges { float x0 = -1.0f, y0 = -1.0f, x1 = 1.0f, y1 = 1.0f; };  // of the picture (clip space): a part of it
+        struct Span { int x0 = 0, y0 = 0, x1 = INT_MAX, y1 = INT_MAX; };  // cells of a land, the last ones not
+
+        // the cells from which something can be seen in a part of a picture, or throw its shadow into it
+        Span Under(const Loaded& w, const Order& a_o, const Edges& e, float a_reach, bool a_shadows)
+        {
+            const auto& v = a_o.view;
+            const Axes  a(v);
+            const auto& sun = a_o.look.sun;
+            const float s = v.Scale(), low = std::min(w.lowest, -14000.0f), sy = std::max(std::sin(v.tilt), 0.05f);
+            float       box[4]{ 1.0e9f, 1.0e9f, -1.0e9f, -1.0e9f };
+            for (const float x : { e.x0, e.x1 }) for (const float y : { e.y0, e.y1 }) for (const float z : { a_shadows ? low : w.lowest, w.highest }) {
+                const float across = x * v.width * 0.5f / s, along = (y * v.height * 0.5f / s - a.up[2] * (z - v.z)) / sy;
+                for (const float down : { 0.0f, a_shadows ? std::max(w.highest + a_reach - z, 0.0f) : 0.0f }) {
+                    const float gx = v.x + std::cos(v.yaw) * across + std::sin(v.yaw) * along + sun[0] / std::max(sun[2], 0.1f) * down, gy = v.y - std::sin(v.yaw) * across + std::cos(v.yaw) * along + sun[1] / std::max(sun[2], 0.1f) * down;
+                    box[0] = std::min(box[0], gx), box[1] = std::min(box[1], gy), box[2] = std::max(box[2], gx), box[3] = std::max(box[3], gy);
+                }
+            }
+            // (what stands out of its cell's height or place: its reach over the ground, as much again leaning into sight)
+            const float room = a_reach * (1.0f + std::abs(a.up[2]) / sy) + kCell;
+            const auto  cell = [](float at, int from, int most) { return std::clamp(static_cast<int>(std::floor(at / kCell)) - from, 0, most); };
+            return { cell(box[0] - room, w.x, w.wide), cell(box[1] - room, w.y, w.high), cell(box[2] + room + kCell, w.x, w.wide), cell(box[3] + room + kCell, w.y, w.high) };
+        }
+
+        struct Sweep  // only what throws its shadow into that part
+        {
+            const Order* order;
+            Edges        in;
+            float        low;  // no ground under this
+        };
+        void Pick(const Loaded& w, const float (&r0)[4], const float (&r1)[4], float a_scale, bool a_sun, unsigned a_kinds, std::uint32_t a_land, List& a_out, const Edges& e = {}, const Sweep* a_sweep = nullptr, const Span& a_span = {})
         {
             const auto had = a_out.data.size();
             const float len0 = std::hypot(r0[0], r0[1], r0[2]), len1 = std::hypot(r1[0], r1[1], r1[2]);
-            const auto  off = [&](const float* p, float r) { return std::abs(r0[0] * p[0] + r0[1] * p[1] + r0[2] * p[2] + r0[3]) > 1.0f + r * len0 || std::abs(r1[0] * p[0] + r1[1] * p[1] + r1[2] * p[2] + r1[3]) > 1.0f + r * len1; };
+            const auto  dot = [](const float* a_row, const float* p) { return a_row[0] * p[0] + a_row[1] * p[1] + a_row[2] * p[2] + a_row[3]; };
+            float       by[2]{}, len[2]{};  // a shadow's way over the picture, a unit it falls
+            if (a_sweep) for (int i = 0; i < 2; ++i) {
+                const auto& row = a_sweep->order->rows[i];
+                const auto& sun = a_sweep->order->look.sun;
+                by[i] = -(row[0] * sun[0] + row[1] * sun[1] + row[2] * sun[2]) / std::max(sun[2], 0.1f), len[i] = std::hypot(row[0], row[1], row[2]);
+            }
+            const auto  off = [&](const float* p, float q) {
+                const float x = dot(r0, p), y = dot(r1, p);
+                if (x > e.x1 + q * len0 || x < e.x0 - q * len0 || y > e.y1 + q * len1 || y < e.y0 - q * len1) return true;
+                if (!a_sweep) return false;
+                const auto& in = a_sweep->in;
+                const float down = std::max(p[2] + q - a_sweep->low, 0.0f), sx = dot(a_sweep->order->rows[0], p), sy = dot(a_sweep->order->rows[1], p), tx = sx + by[0] * down, ty = sy + by[1] * down;
+                return std::min(sx, tx) > in.x1 + q * len[0] || std::max(sx, tx) < in.x0 - q * len[0] || std::min(sy, ty) > in.y1 + q * len[1] || std::max(sy, ty) < in.y0 - q * len[1];
+            };
+            const float half[2]{ static_cast<float>(w.wide) * kCell * 0.5f, static_cast<float>(w.high) * kCell * 0.5f }, all[3]{ static_cast<float>(w.x) * kCell + half[0], static_cast<float>(w.y) * kCell + half[1], 0.0f };
+            if (off(all, std::hypot(half[0], half[1]) + 60000.0f)) return;
             // px across, half of it: smaller is not drawn; px a simpler one may be off by
-            const float least = a_sun ? 3.0f : std::clamp(2.8f - a_scale * 60.0f, 1.0f, 2.8f), error = a_sun ? 2.4f : std::clamp(3.2f - a_scale * 60.0f, 1.2f, 3.2f);
-            static std::vector<std::pair<std::uint32_t, std::uint32_t>> found;  // the chooser's thread alone
-            static std::vector<std::uint32_t>                           counts, at;
+            const float least = a_sun ? 3.5f : std::clamp(3.0f - a_scale * 45.0f, 1.0f, 3.0f), error = a_sun ? 4.0f : std::clamp(4.2f - a_scale * 60.0f, 1.2f, 4.2f);
+            thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> found;
+            thread_local std::vector<std::uint32_t>                           counts, at;
             found.clear();
-            counts.assign(w.models.size() * World::kLods + 1, 0);
-            for (std::size_t i = 0; i < w.present.size(); ++i) {
+            const int across = (w.wide + 7) / 8, right = std::min(a_span.x1, w.wide), bottom = std::min(a_span.y1, w.high);
+            for (int row = a_span.y0 / 8; row * 8 < bottom; ++row) for (int column = a_span.x0 / 8; column * 8 < right; ++column) {
+                const auto& block = w.blocks[static_cast<std::size_t>(row * across + column)];
+                if (block[3] <= 0.0f || off(block.data(), block[3])) continue;
+            for (int cy = std::max(row * 8, a_span.y0); cy < std::min(row * 8 + 8, bottom); ++cy) for (int cx = std::max(column * 8, a_span.x0); cx < std::min(column * 8 + 8, right); ++cx) {
+                const auto i = static_cast<std::size_t>(cy) * static_cast<std::size_t>(w.wide) + static_cast<std::size_t>(cx);
+                if (w.starts[i] == w.starts[i + 1]) continue;
                 const float middle[3]{ (static_cast<float>(static_cast<int>(i) % w.wide + w.x) + 0.5f) * kCell, (static_cast<float>(static_cast<int>(i) / w.wide + w.y) + 0.5f) * kCell, w.middle[i] };
-                if (w.starts[i] == w.starts[i + 1] || off(middle, w.reach[i])) continue;
+                if (off(middle, w.reach[i])) continue;
                 for (auto n = w.starts[i]; n < w.starts[i + 1]; ++n) {
                     const auto& b = w.bounds[n];
                     const float px = b[3] * a_scale;
@@ -312,16 +382,12 @@ namespace Render
                     if (!(a_kinds >> w.models[w.which[n]].kind & 1) || off(b.data(), b[3])) continue;
                     auto level = static_cast<std::uint32_t>(World::kLods - 1);
                     while (level > 0 && px > error * World::kFine[level - 1]) --level;
-                    const auto key = w.which[n] * static_cast<std::uint32_t>(World::kLods) + level;
-                    ++counts[key + 1];
-                    found.emplace_back(key, n);
+                    found.emplace_back(w.which[n] * static_cast<std::uint32_t>(World::kLods) + level, n);
                 }
             }
-            for (std::size_t i = 1; i < counts.size(); ++i) counts[i] += counts[i - 1];
-            at.assign(counts.begin(), counts.end());
-            a_out.data.resize(had + found.size());
-            for (const auto& [key, n] : found) {
-                auto& to = a_out.data[had + at[key]++];
+            }
+            if (found.empty()) return;
+            const auto instance = [&](Instance& to, std::uint32_t n) {
                 const auto& p = w.places[n];
                 const auto& fit = w.fits[w.which[n]];
                 for (std::size_t a = 0; a < 3; ++a) {  // out of the model's box, then to where it stands
@@ -331,16 +397,29 @@ namespace Render
                 }
                 to.extra[0] = to.extra[1] = to.extra[2] = 0.0f;
                 to.extra[3] = w.places[n][12];
-            }
-            for (std::size_t i = 0; i < w.models.size(); ++i) {
+            };
+            const auto call = [&](std::size_t a_key, std::uint32_t from, std::uint32_t to) {
+                const auto  i = a_key / World::kLods, l = a_key % World::kLods;
                 const auto& m = w.models[i];
-                for (std::size_t l = 0; l < World::kLods; ++l) {
-                    const auto from = counts[i * World::kLods + l], to = counts[i * World::kLods + l + 1];
-                    if (to == from || m.count[l] == 0) continue;
-                    a_out.calls.push_back({ m.count[l], to - from, m.first[l], m.base, static_cast<UINT>(had) + from, m.kind, a_land, w.fits[i].of.get(), w.fits[i].wide });
-                    a_out.triangles += static_cast<std::size_t>(m.count[l]) / 3 * (to - from);
+                if (m.count[l] == 0) return;
+                a_out.calls.push_back({ m.count[l], to - from, m.first[l], m.base, static_cast<UINT>(had) + from, m.kind, a_land, w.fits[i].of.get(), w.fits[i].wide });
+                a_out.triangles += static_cast<std::size_t>(m.count[l]) / 3 * (to - from);
+            };
+            a_out.data.resize(had + found.size());
+            if (found.size() * 8 < w.models.size() * World::kLods) {  // few of many
+                std::ranges::sort(found);
+                for (std::size_t i = 0, from = 0; i < found.size(); ++i) {
+                    instance(a_out.data[had + i], found[i].second);
+                    if (i + 1 == found.size() || found[i + 1].first != found[i].first) call(found[i].first, static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(i + 1)), from = i + 1;
                 }
+                return;
             }
+            counts.assign(w.models.size() * World::kLods + 1, 0);
+            for (const auto& [key, n] : found) ++counts[key + 1];
+            for (std::size_t i = 1; i < counts.size(); ++i) counts[i] += counts[i - 1];
+            at.assign(counts.begin(), counts.end());
+            for (const auto& [key, n] : found) instance(a_out.data[had + at[key]++], n);
+            for (std::size_t i = 0; i + 1 < counts.size(); ++i) if (counts[i + 1] > counts[i]) call(i, counts[i], counts[i + 1]);
         }
 
         // the heights of what a picture shows, but for the odd ones
@@ -381,57 +460,74 @@ namespace Render
             return { low, at(all.size() - 1 - all.size() / 20) };
         }
 
-        // the square of the light a picture needs. False: the one there is covers it, not far too coarsely
-        bool Aim(const Order& a_o, Sun& s)
+        // the square of the light set over a point: on whole texels, so that the shadows' edges stay as they are from one to the next
+        void Place(Sun& s, const float (&at)[3])
         {
-            auto [low, high] = Heights(a_o);
-            const bool same = s.world == a_o.world->id && s.trees == a_o.look.trees && s.plants == a_o.look.plants && std::equal(std::begin(s.dir), std::end(s.dir), std::begin(a_o.look.sun));
-            // the heights it is aimed at are kept while they still do
-            if (!same || low < s.low || high > s.high || s.high - s.low > (high - low) * 2.0f + 1500.0f) {
-                const float room = 200.0f + (high - low) * 0.2f;
-                s.low = low - room, s.high = high + room;
-            }
-            low = s.low, high = s.high;
-            const auto& v = a_o.view;
-            const auto& d = a_o.look.sun;
-            const float st = std::sin(v.tilt), mid = (low + high) * 0.5f, back = (mid - v.z) / std::max(st, 0.2f) * std::cos(v.tilt);
-            const float at[3]{ v.x - std::sin(v.yaw) * back, v.y - std::cos(v.yaw) * back, mid };  // in the picture's middle, at the height of what is there
-            const float need = std::hypot(v.range * v.width / v.height, v.range / std::max(st, 0.35f)) + 500.0f + std::min((high - low) * 0.6f, 8000.0f);
+            const auto& d = s.dir;
             const float flat = std::hypot(d[0], d[1]), ax[3]{ -d[1] / flat, d[0] / flat, 0.0f }, ay[3]{ -d[2] * ax[1], d[2] * ax[0], flat };
             const auto  along = [&](const float* a) { return a[0] * at[0] + a[1] * at[1] + a[2] * at[2]; };
-            const float cu = along(ax), cv = along(ay);
-            if (same && std::max(std::abs(cu - s.u), std::abs(cv - s.v)) + need <= s.half && s.half <= need * 2.6f) return false;
-            // in steps, on whole texels: the shadows' edges stay as they are from one to the next
-            s.half = std::pow(1.2f, std::ceil(std::log(need * 1.35f) / std::log(1.2f)));
             const float texel = 2.0f * s.half / static_cast<float>(kSunSize), deep = s.half + 8000.0f;
-            s.u = std::round(cu / texel) * texel, s.v = std::round(cv / texel) * texel;
-            s.world = a_o.world->id, s.trees = a_o.look.trees, s.plants = a_o.look.plants;
-            std::copy_n(d, 3, s.dir);
+            s.u = std::round(along(ax) / texel) * texel, s.v = std::round(along(ay) / texel) * texel;
             for (int i = 0; i < 3; ++i) s.x[i] = ax[i] / s.half, s.y[i] = ay[i] / s.half, s.z[i] = -d[i] / (2.0f * deep);
             s.x[3] = -s.u / s.half, s.y[3] = -s.v / s.half, s.z[3] = 0.5f + along(d) / (2.0f * deep);
-            return true;
+        }
+
+        // how far from the picture's middle the light's square has to reach, whichever way it is turned; at: that middle, where what is there lies
+        float Needed(const View& v, float low, float high, float (&at)[3])
+        {
+            const float st = std::sin(v.tilt), mid = (low + high) * 0.5f, back = (mid - v.z) / std::max(st, 0.2f) * std::cos(v.tilt);
+            at[0] = v.x - std::sin(v.yaw) * back, at[1] = v.y - std::cos(v.yaw) * back, at[2] = mid;
+            return std::hypot(v.range * v.width / v.height, v.range / std::max(st, 0.35f)) + 500.0f + std::min((high - low) * 0.6f, 8000.0f);
+        }
+
+        // The light's maps: the light stands still while the view does not, so they are kept: squares of a few sizes, each twice as
+        // wide as the one before, the largest over all there is. A picture takes the finest of those that cover it
+        constexpr float kLeastHalf = 8000.0f;
+        float Largest(const Scene& w)
+        {
+            const float all = std::hypot(w.box[2] - w.box[0], w.box[3] - w.box[1]) * 0.5f * 1.05f + 12000.0f;
+            float       half = kLeastHalf;
+            while (half < all) half *= 2.0f;
+            return half;
+        }
+
+        // how far the middle of what a view shows is from the middle of the square
+        float Aside(const Sun& s, const float (&at)[3])
+        {
+            const float flat = std::hypot(s.dir[0], s.dir[1]), ax[3]{ -s.dir[1] / flat, s.dir[0] / flat, 0.0f }, ay[3]{ -s.dir[2] * ax[1], s.dir[2] * ax[0], flat };
+            const auto  along = [&](const float* a) { return a[0] * at[0] + a[1] * at[1] + a[2] * at[2]; };
+            return std::hypot(along(ax) - s.u, along(ay) - s.v);
+        }
+
+        bool Like(const Sun& s, const Scene& w, const Look& l) { return s.world == w.id && s.trees == l.trees && s.plants == l.plants && std::equal(std::begin(s.dir), std::end(s.dir), std::begin(l.sun)); }
+
+        // the cells of land in a part of the picture
+        void Fields(const Order& a_o, const Edges& e, Chosen& c)
+        {
+            const auto outside = [](float a, float a_low, float a_high, const float (&r)[4]) { const float room = 9000.0f * std::hypot(r[0], r[1], r[2]); return a > a_high + room || a < a_low - room; };
+            const auto off = [&](float x, float y, float z) { const auto at = [&](const float (&r)[4]) { return r[0] * x + r[1] * y + r[2] * z + r[3]; }; return outside(at(a_o.rows[0]), e.x0, e.x1, a_o.rows[0]) || outside(at(a_o.rows[1]), e.y0, e.y1, a_o.rows[1]); };
+            for (const auto& land : a_o.world->lands) {
+                const auto& w = *land;
+                auto&       cells = c.cells.emplace_back();
+                const auto  span = Under(w, a_o, e, 9000.0f, false);
+                for (int cy = span.y0; cy < span.y1; ++cy) for (int cx = span.x0; cx < span.x1; ++cx) {
+                    const int   i = cy * w.wide + cx;
+                    const float x = (static_cast<float>(cx + w.x) + 0.5f) * kCell, y = (static_cast<float>(cy + w.y) + 0.5f) * kCell;
+                    if (w.present[static_cast<std::size_t>(i)] && !off(x, y, w.middle[static_cast<std::size_t>(i)])) cells.push_back(i % w.wide), cells.push_back(i / w.wide);
+                }
+            }
         }
 
         Chosen Choose(const Order& a_o)
         {
             Chosen         c;
+            const auto     start = Clock::now();
             const auto&    lands = a_o.world->lands;
             const unsigned grows = (a_o.look.trees ? 8u : 0u) | (a_o.look.plants ? 48u : 0u);
-            for (std::uint32_t k = 0; k < lands.size(); ++k) Pick(*lands[k], a_o.rows[0], a_o.rows[1], a_o.view.Scale(), false, 3u | grows | (a_o.look.water ? 4u : 0u), k, c.things);
-            if (a_o.look.shadows > 0.0f) {
-                c.drawSun = Aim(a_o, lastSun);
-                c.sun = lastSun;
-                if (c.drawSun) for (std::uint32_t k = 0; k < lands.size(); ++k) Pick(*lands[k], c.sun.x, c.sun.y, static_cast<float>(kSunSize) / (2.0f * c.sun.half), true, 3u | grows, k, c.shadows);
-            }
-            const auto off = [&](const float (&r)[4], float x, float y, float z) { return std::abs(r[0] * x + r[1] * y + r[2] * z + r[3]) > 1.0f + 9000.0f * std::hypot(r[0], r[1], r[2]); };
-            for (const auto& land : lands) {
-            const auto& w = *land;
-            auto&       cells = c.cells.emplace_back();
-            for (int i = 0; i < static_cast<int>(w.present.size()); ++i) {
-                const float x = (static_cast<float>(i % w.wide + w.x) + 0.5f) * kCell, y = (static_cast<float>(i / w.wide + w.y) + 0.5f) * kCell, z = w.middle[static_cast<std::size_t>(i)];
-                if (w.present[static_cast<std::size_t>(i)] && !off(a_o.rows[0], x, y, z) && !off(a_o.rows[1], x, y, z)) cells.push_back(i % w.wide), cells.push_back(i / w.wide);
-            }
-            }
+            for (std::uint32_t k = 0; k < lands.size(); ++k) Pick(*lands[k], a_o.rows[0], a_o.rows[1], a_o.view.Scale() * a_o.fine, false, 3u | grows | (a_o.look.water ? 4u : 0u), k, c.things);
+            std::tie(c.low, c.high) = Heights(a_o);
+            Fields(a_o, {}, c);
+            c.ms = static_cast<float>(MsSince(start));
             return c;
         }
 
@@ -453,85 +549,192 @@ namespace Render
             }
         }
 
+        void Caster()
+        {
+            for (;;) {
+                Cast o;
+                {
+                    std::unique_lock guard(castLock);
+                    castWake.wait(guard, [] { return castAsked.has_value(); });
+                    o = std::move(*castAsked);
+                    castAsked.reset();
+                }
+                const auto     start = Clock::now();
+                const auto&    s = o.sun;
+                const unsigned kinds = 3u | (s.trees ? 8u : 0u) | (s.plants ? 48u : 0u);
+                for (std::uint32_t k = 0; k < o.world->lands.size(); ++k) Pick(*o.world->lands[k], s.x, s.y, static_cast<float>(kSunSize) / (2.0f * s.half), true, kinds, k, o.list);
+                o.ms = static_cast<float>(MsSince(start));
+                std::scoped_lock guard(castLock);
+                castChosen = std::move(o);
+                castDone.notify_all();
+            }
+        }
+
         // ---- the shaders, compiled on a thread
-        enum Entry { kVs, kPs, kVsSun, kVsRoad, kPsRoad, kVsAll, kVsLand, kPsLand, kPsShade, kPsShadeMs, kPsSea, kEntries };
+        enum Entry { kVs, kPs, kVsSun, kVsRoad, kPsRoad, kVsAll, kVsLand, kPsLand, kPsColour, kPsColour2, kPsColour4, kPsSea, kPsSky, kVsDrop, kPsDrop, kEntries };
         struct
         {
             std::atomic_bool done = false;
             ComPtr<ID3DBlob> blobs[kEntries];
         } compiled;
 
+        // two sheets of clouds without a seam, each its own; with their smaller ones
+        constexpr int                           kNoise = 512;
+        std::vector<std::vector<std::uint16_t>> noise;
+
+        void Noise()
+        {
+            std::vector<float> all(kNoise * kNoise * 2);
+            const auto hash = [](std::uint32_t x, std::uint32_t y, std::uint32_t s) {
+                std::uint32_t h = x * 374761393u + y * 668265263u + s * 2246822519u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                return static_cast<float>((h ^ (h >> 16)) & 0xFFFF) / 65535.0f * 6.2831853f;
+            };
+            for (std::uint32_t c = 0; c < 2; ++c) {
+                float least = 1e9f, most = -1e9f;
+                for (int y = 0; y < kNoise; ++y) for (int x = 0; x < kNoise; ++x) {
+                    float sum = 0.0f, part = 1.0f;
+                    for (std::uint32_t o = 0, n = 5; o < 6; ++o, n *= 2, part *= 0.52f) {
+                        const float u = static_cast<float>(x) * static_cast<float>(n) / kNoise, v = static_cast<float>(y) * static_cast<float>(n) / kNoise;
+                        const auto  i = static_cast<std::uint32_t>(u), j = static_cast<std::uint32_t>(v);
+                        const float fx = u - static_cast<float>(i), fy = v - static_cast<float>(j);
+                        const auto  at = [&](std::uint32_t a, std::uint32_t b) { const float t = hash((i + a) % n, (j + b) % n, o * 7 + c * 101); return std::cos(t) * (fx - static_cast<float>(a)) + std::sin(t) * (fy - static_cast<float>(b)); };
+                        const float sx = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f), sy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+                        sum += part * std::lerp(std::lerp(at(0, 0), at(1, 0), sx), std::lerp(at(0, 1), at(1, 1), sx), sy);
+                    }
+                    all[static_cast<std::size_t>(y * kNoise + x) * 2 + c] = sum;
+                    least = std::min(least, sum), most = std::max(most, sum);
+                }
+                for (std::size_t i = c; i < all.size(); i += 2) all[i] = (all[i] - least) / (most - least);
+            }
+            for (int n = kNoise; n; n /= 2) {
+                auto& to = noise.emplace_back();
+                for (const float f : all) to.push_back(static_cast<std::uint16_t>(f * 65535.0f + 0.5f));
+                std::vector<float> less;
+                for (int y = 0; y < n / 2; ++y) for (int x = 0; x < n / 2; ++x) for (int c = 0; c < 2; ++c) {
+                    const auto at = [&](int a, int b) { return all[static_cast<std::size_t>((y * 2 + b) * n + x * 2 + a) * 2 + static_cast<std::size_t>(c)]; };
+                    less.push_back((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25f);
+                }
+                all = std::move(less);
+            }
+        }
+
         void Compile()
         {
             constexpr std::pair<const char*, const char*> kNames[kEntries]{ { "VS", "vs_5_0" }, { "PS", "ps_5_0" }, { "VSSun", "vs_5_0" }, { "VSRoad", "vs_5_0" }, { "PSRoad", "ps_5_0" }, { "VSAll", "vs_5_0" },
-                { "VSLand", "vs_5_0" }, { "PSLand", "ps_5_0" }, { "PSShade", "ps_5_0" }, { "PSShadeMs", "ps_5_0" }, { "PSSea", "ps_5_0" } };
-            for (int i = 0; i < kEntries; ++i) {
+                { "VSLand", "vs_5_0" }, { "PSLand", "ps_5_0" }, { "PSColour", "ps_5_0" }, { "PSColour", "ps_5_0" }, { "PSColour", "ps_5_0" }, { "PSSea", "ps_5_0" }, { "PSSky", "ps_5_0" }, { "VSDrop", "vs_5_0" }, { "PSDrop", "ps_5_0" } };
+            // the colours' one takes a second or two: several at once
+            std::atomic_int          next = 0;
+            std::vector<std::thread> threads;
+            for (int n = 0; n < 4; ++n) threads.emplace_back([&] { for (int i; (i = next++) < kEntries;) {
                 ComPtr<ID3DBlob> errors;
-                if (FAILED(D3DCompile(Shader::kText, sizeof(Shader::kText) - 1, "world", nullptr, nullptr, kNames[i].first, kNames[i].second, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled.blobs[i], &errors)))
+                const D3D_SHADER_MACRO many[]{ { "MANY", i == kPsColour2 || i == kPsColour4 ? "1" : "0" }, { "SAMPLES", i == kPsColour4 ? "4" : i == kPsColour2 ? "2" : "1" }, {} };
+                const std::string_view text = i >= kPsSky ? std::string_view(Shader::kSky) : std::string_view(Shader::kText);
+                if (FAILED(D3DCompile(text.data(), text.size(), "world", many, nullptr, kNames[i].first, kNames[i].second, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled.blobs[i], &errors)))
                     logger::error("render: {} does not compile: {}", kNames[i].first, errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
-            }
+            } });
+            Noise();
+            for (auto& one : threads) one.join();
             compiled.done = true;
         }
 
         // ---- render thread from here on
-        struct Constants { float row0[4], row1[4], row2[4], size[4], road[4], snowMap[4], sunX[4], sunY[4], sunZ[4], sunDir[4], sunLook[4], around[4]; };
+        struct Constants { float row0[4], row1[4], row2[4], size[4], road[4], snowMap[4], sunX[4], sunY[4], sunZ[4], sunDir[4], sunLook[4], around[4], tint[4], stepX[4], stepY[4], stepZ[4], air[4]; };
+
+        struct SkyConstants { float rows[3][4], size[4], box[4], here[4], now[4], calm[4], drift[2][4], fall[4], sun[4], eye[4]; };
 
         constexpr int kGrids[]{ 32, 16, 8, 4 }, kStrides = 4;  // points a cell of the land; every 1, 2, 4, 8 of them a triangle
         struct
         {
             bool                             tried = false, ready = false;
-            ComPtr<ID3D11VertexShader>       vs, vsSun, vsRoad, vsAll, vsLand;
-            ComPtr<ID3D11PixelShader>        ps, psRoad, psLand, psSea, psShade[2];
+            ComPtr<ID3D11VertexShader>       vs, vsSun, vsRoad, vsAll, vsLand, vsDrop;
+            ComPtr<ID3D11PixelShader>        ps, psRoad, psLand, psSea, psColour[3], psSky, psDrop;
             ComPtr<ID3D11InputLayout>        layout, roadLayout;
-            ComPtr<ID3D11Buffer>             cb, kindCb, shadeCb, gridCb, gridIb, cells;
+            ComPtr<ID3D11Buffer>             cb, kindCb, shadeCb, skyCb, gridCb, gridIb, cells;
             ComPtr<ID3D11ShaderResourceView> cellsSrv;
             UINT                             cellRoom = 0;
             UINT                             first[4][kStrides]{}, count[4][kStrides]{};
             ComPtr<ID3D11RasterizerState>    raster, sunRaster;
             ComPtr<ID3D11DepthStencilState>  depth, corners;
-            ComPtr<ID3D11BlendState>         plain, most, times;
-            ComPtr<ID3D11SamplerState>       compare;
-            ComPtr<ID3D11DepthStencilView>   sunDsv;
-            ComPtr<ID3D11ShaderResourceView> sunSrv;
+            ComPtr<ID3D11BlendState>         plain, most, times, over;
+            ComPtr<ID3D11SamplerState>       compare, wrap, edge;
+            ComPtr<ID3D11ShaderResourceView> noise, grain;
+            ComPtr<ID3D11BlendState>         onSea;
         } r;
 
-        struct Target
+        struct  // what is where: each point's surface and depth, the roads (Shader.h: Thin)
         {
             int                              width = 0, height = 0;
             UINT                             samples = 0;
-            ComPtr<ID3D11Texture2D>          color, depthTex;
             ComPtr<ID3D11RenderTargetView>   rtv, roadRtv;
-            ComPtr<ID3D11DepthStencilView>   dsv, dsvRead;
-            ComPtr<ID3D11ShaderResourceView> depthSrv, roadSrv;
+            ComPtr<ID3D11DepthStencilView>   dsv;
+            ComPtr<ID3D11ShaderResourceView> srv, depthSrv, roadSrv;
         } target;
 
-        struct Picture
+        struct SunMap
         {
-            ComPtr<ID3D11Texture2D>          texture;
+            ComPtr<ID3D11DepthStencilView>   dsv;
             ComPtr<ID3D11ShaderResourceView> srv;
+            Sun                              held, begun;  // all of it drawn; ...some of it: the calls before next
+            std::size_t                      next = 0;
+            bool                             none = false;  // no room for it
+        } suns[4], spare, stripMap;  // those there are; the one being drawn; a strip's own
+
+        struct Sheet  // the picture there is, and room for the next
+        {
+            ComPtr<ID3D11Texture2D>          color, depth;
+            ComPtr<ID3D11RenderTargetView>   colorRtv, depthRtv;
+            ComPtr<ID3D11ShaderResourceView> srv, depthSrv;
             std::uint32_t                    world = 0;  // 0: none
             View                             view;
             Look                             look;
-        } picture;
+            Sun                              sun;
+            float                            scale = 0.0f;  // what is on it was chosen for this
+        } sheets[2];
+        int    front = 0;
+        Sheet& Shown() { return sheets[front]; }
+
+        struct  // the picture with the weather over it
+        {
+            ComPtr<ID3D11Texture2D>          texture;
+            ComPtr<ID3D11RenderTargetView>   rtv;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            int                              width = 0, height = 0;
+            Clock::time_point                last{};
+            double                           clouds = 0.31, mist = 0.0, rain = 0.0, snow = 0.0, time = 0.0;
+        } skies;
 
         struct Vessel  // the instances' buffer
         {
             ComPtr<ID3D11Buffer> buffer;
             UINT                 room = 0;
-        } thingsIn, shadowsIn;
+        };
 
-        struct
+        struct Job  // a list, and how far it has been drawn
         {
             Order  order;
             Chosen list;
-            bool   waiting = false, fresh = false;  // the chooser is at the next one; this one is not on the GPU yet
-        } job;
+            bool   fresh = false;  // not on the GPU yet
+            Vessel things, shadows;
+        } job, strip, cast;  // (cast: into the spare map)
+        std::size_t castPoured = 0;
+        bool casting = false, castWaiting = false;  // there is some of it to draw; it is being chosen
+        bool waiting = false;  // the chooser is at the next list
+
+        struct  // what is being drawn
+        {
+            Order*     order = nullptr;
+            Chosen*    list = nullptr;
+            D3D11_RECT clip{};
+        } on;
         Stats stats;
+        std::vector<float> spent[4];  // ms of each picture since Recount: whole, moved (the GPU's); the same (the CPU's)
 
         struct Query
         {
             ComPtr<ID3D11Query> clock, from, to;
             bool                pending = false;
+            int                 kind = 0;  // 1 a strip, 2 all of it drawn
         } queries[8];
 
         bool Init(ID3D11Device* d)
@@ -542,13 +745,13 @@ namespace Render
             for (const auto& blob : b) if (!blob) return false;
             const auto vs = [&](Entry e, ComPtr<ID3D11VertexShader>& to) { return SUCCEEDED(d->CreateVertexShader(b[e]->GetBufferPointer(), b[e]->GetBufferSize(), nullptr, &to)); };
             const auto ps = [&](Entry e, ComPtr<ID3D11PixelShader>& to) { return SUCCEEDED(d->CreatePixelShader(b[e]->GetBufferPointer(), b[e]->GetBufferSize(), nullptr, &to)); };
-            bool       ok = vs(kVs, r.vs) && ps(kPs, r.ps) && vs(kVsSun, r.vsSun) && vs(kVsRoad, r.vsRoad) && ps(kPsRoad, r.psRoad) && vs(kVsAll, r.vsAll) && vs(kVsLand, r.vsLand) && ps(kPsLand, r.psLand) && ps(kPsShade, r.psShade[0]) && ps(kPsShadeMs, r.psShade[1]) && ps(kPsSea, r.psSea);
+            bool       ok = vs(kVs, r.vs) && ps(kPs, r.ps) && vs(kVsSun, r.vsSun) && vs(kVsRoad, r.vsRoad) && ps(kPsRoad, r.psRoad) && vs(kVsAll, r.vsAll) && vs(kVsLand, r.vsLand) && ps(kPsLand, r.psLand) && ps(kPsColour, r.psColour[0]) && ps(kPsColour2, r.psColour[1]) && ps(kPsColour4, r.psColour[2]) && ps(kPsSea, r.psSea) && ps(kPsSky, r.psSky) && vs(kVsDrop, r.vsDrop) && ps(kPsDrop, r.psDrop);
             const D3D11_INPUT_ELEMENT_DESC elements[]{ { "POSITION", 0, DXGI_FORMAT_R16G16B16A16_UNORM, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 }, { "ROW", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
                 { "ROW", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1 }, { "ROW", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D11_INPUT_PER_INSTANCE_DATA, 1 }, { "EXTRA", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1 } };
             const D3D11_INPUT_ELEMENT_DESC road{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
             ok = ok && SUCCEEDED(d->CreateInputLayout(elements, 5, b[kVs]->GetBufferPointer(), b[kVs]->GetBufferSize(), &r.layout)) && SUCCEEDED(d->CreateInputLayout(&road, 1, b[kVsRoad]->GetBufferPointer(), b[kVsRoad]->GetBufferSize(), &r.roadLayout));
             const auto room = [&](UINT a_size, ComPtr<ID3D11Buffer>& to) { const D3D11_BUFFER_DESC c{ a_size, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 }; return SUCCEEDED(d->CreateBuffer(&c, nullptr, &to)); };
-            ok = ok && room(sizeof(Constants), r.cb) && room(16, r.kindCb) && room(16, r.shadeCb) && room(32, r.gridCb);
+            ok = ok && room(sizeof(Constants), r.cb) && room(16, r.kindCb) && room(16, r.shadeCb) && room(sizeof(SkyConstants), r.skyCb) && room(32, r.gridCb);
             std::vector<std::uint32_t> ix;
             for (int g = 0; g < 4; ++g) {
                 const auto n = static_cast<std::uint32_t>(kGrids[g]), side = n + 1;
@@ -567,9 +770,9 @@ namespace Render
             const D3D11_SUBRESOURCE_DATA from{ ix.data(), 0, 0 };
             ok = ok && SUCCEEDED(d->CreateBuffer(&id, &from, &r.gridIb));
             D3D11_RASTERIZER_DESC rs{};
-            rs.FillMode = D3D11_FILL_SOLID, rs.CullMode = D3D11_CULL_NONE, rs.DepthClipEnable = rs.MultisampleEnable = TRUE;
+            rs.FillMode = D3D11_FILL_SOLID, rs.CullMode = D3D11_CULL_NONE, rs.DepthClipEnable = rs.MultisampleEnable = rs.ScissorEnable = TRUE;
             ok = ok && SUCCEEDED(d->CreateRasterizerState(&rs, &r.raster));
-            rs.DepthClipEnable = FALSE, rs.MultisampleEnable = FALSE, rs.SlopeScaledDepthBias = 1.5f, rs.DepthBiasClamp = 0.01f;  // what stands nearer to the sun than the map reaches still throws its shadow
+            rs.DepthClipEnable = FALSE, rs.MultisampleEnable = rs.ScissorEnable = FALSE, rs.SlopeScaledDepthBias = 1.5f, rs.DepthBiasClamp = 0.01f;  // what stands nearer to the sun than the map reaches still throws its shadow
             ok = ok && SUCCEEDED(d->CreateRasterizerState(&rs, &r.sunRaster));
             D3D11_DEPTH_STENCIL_DESC ds{};  // the stencil: 1 where what stands on the land is on top
             ds.DepthEnable = TRUE, ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL, ds.DepthFunc = D3D11_COMPARISON_LESS, ds.StencilEnable = TRUE, ds.StencilReadMask = ds.StencilWriteMask = 0xFF;
@@ -586,52 +789,83 @@ namespace Render
             ok = ok && SUCCEEDED(d->CreateBlendState(&bd, &r.most));
             bd.RenderTarget[0] = { TRUE, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_SRC_COLOR, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
             ok = ok && SUCCEEDED(d->CreateBlendState(&bd, &r.times));
+            bd.RenderTarget[0] = { TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
+            ok = ok && SUCCEEDED(d->CreateBlendState(&bd, &r.over));
+            bd.IndependentBlendEnable = TRUE;  // the depth beside the colour as it is
+            bd.RenderTarget[0] = { TRUE, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
+            bd.RenderTarget[1].BlendEnable = FALSE, bd.RenderTarget[1].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            ok = ok && SUCCEEDED(d->CreateBlendState(&bd, &r.onSea));
             D3D11_SAMPLER_DESC sm{};
             sm.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;  // off the map: lit
             std::ranges::fill(sm.BorderColor, 1.0f);
             sm.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL, sm.MaxLOD = D3D11_FLOAT32_MAX;
             ok = ok && SUCCEEDED(d->CreateSamplerState(&sm, &r.compare));
+            sm.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, sm.ComparisonFunc = D3D11_COMPARISON_NEVER, sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+            ok = ok && SUCCEEDED(d->CreateSamplerState(&sm, &r.wrap));
+            {
+                std::vector<std::uint16_t> chance(256 * 256);
+                std::uint32_t              x = 2463534242u;
+                for (auto& one : chance) x ^= x << 13, x ^= x >> 17, x ^= x << 5, one = static_cast<std::uint16_t>(x >> 8);
+                const D3D11_TEXTURE2D_DESC   td{ 256, 256, 1, 1, DXGI_FORMAT_R16_UNORM, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                const D3D11_SUBRESOURCE_DATA numbers{ chance.data(), 512, 0 };
+                ComPtr<ID3D11Texture2D>      texture;
+                ok = ok && SUCCEEDED(d->CreateTexture2D(&td, &numbers, &texture)) && SUCCEEDED(d->CreateShaderResourceView(texture.Get(), nullptr, &r.grain));
+            }
+            sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            ok = ok && SUCCEEDED(d->CreateSamplerState(&sm, &r.edge));
+            {
+                std::vector<D3D11_SUBRESOURCE_DATA> each;
+                for (std::size_t i = 0; i < noise.size(); ++i) each.push_back({ noise[i].data(), static_cast<UINT>(kNoise >> i) * 4, 0 });
+                const D3D11_TEXTURE2D_DESC t{ kNoise, kNoise, static_cast<UINT>(each.size()), 1, DXGI_FORMAT_R16G16_UNORM, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                ComPtr<ID3D11Texture2D>    texture;
+                ok = ok && SUCCEEDED(d->CreateTexture2D(&t, each.data(), &texture)) && SUCCEEDED(d->CreateShaderResourceView(texture.Get(), nullptr, &r.noise));
+                noise = {};
+            }
             r.ready = ok;
             logger::info("render: {}", ok ? "ready" : "FAILED");
             return ok;
         }
 
-        bool SunMap(ID3D11Device* d)
+        bool SunRoom(ID3D11Device* d, SunMap& a_map)
         {
-            if (r.sunSrv) return true;
+            if (a_map.srv) return true;
             ComPtr<ID3D11Texture2D>               t;
             const D3D11_TEXTURE2D_DESC            td{ kSunSize, kSunSize, 1, 1, DXGI_FORMAT_R16_TYPELESS, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
             const D3D11_DEPTH_STENCIL_VIEW_DESC   dv{ DXGI_FORMAT_D16_UNORM, D3D11_DSV_DIMENSION_TEXTURE2D, 0, {} };
             D3D11_SHADER_RESOURCE_VIEW_DESC       sv{};
             sv.Format = DXGI_FORMAT_R16_UNORM, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
-            return SUCCEEDED(d->CreateTexture2D(&td, nullptr, &t)) && SUCCEEDED(d->CreateDepthStencilView(t.Get(), &dv, &r.sunDsv)) && SUCCEEDED(d->CreateShaderResourceView(t.Get(), &sv, &r.sunSrv));
+            a_map.held = a_map.begun = {};
+            return SUCCEEDED(d->CreateTexture2D(&td, nullptr, &t)) && SUCCEEDED(d->CreateDepthStencilView(t.Get(), &dv, &a_map.dsv)) && SUCCEEDED(d->CreateShaderResourceView(t.Get(), &sv, &a_map.srv));
         }
+
+        bool Same(const Sun& a, const Sun& b) { return a.world && a.world == b.world && a.trees == b.trees && a.plants == b.plants && a.half == b.half && a.u == b.u && a.v == b.v && std::equal(std::begin(a.dir), std::end(a.dir), std::begin(b.dir)) && a.z[3] == b.z[3]; }
 
         bool Targets(ID3D11Device* d, int w, int h, UINT a_samples)
         {
             if (target.rtv && target.width == w && target.height == h && target.samples == a_samples) return true;
             target = {};
-            const bool           ms = a_samples > 1;
-            D3D11_TEXTURE2D_DESC t{ static_cast<UINT>(w), static_cast<UINT>(h), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { a_samples, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
-            bool                 ok = SUCCEEDED(d->CreateTexture2D(&t, nullptr, &target.color)) && SUCCEEDED(d->CreateRenderTargetView(target.color.Get(), nullptr, &target.rtv));
-            t.Format = DXGI_FORMAT_R24G8_TYPELESS, t.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-            ok = ok && SUCCEEDED(d->CreateTexture2D(&t, nullptr, &target.depthTex));
-            D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
-            dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT, dv.ViewDimension = ms ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
-            ok = ok && SUCCEEDED(d->CreateDepthStencilView(target.depthTex.Get(), &dv, &target.dsv));
-            dv.Flags = D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL;
-            ok = ok && SUCCEEDED(d->CreateDepthStencilView(target.depthTex.Get(), &dv, &target.dsvRead));
+            for (auto& s : sheets) s = {};
+            const bool                      ms = a_samples > 1;
+            ComPtr<ID3D11Texture2D>         thin, depth, road;
+            D3D11_TEXTURE2D_DESC            t{ static_cast<UINT>(w), static_cast<UINT>(h), 1, 1, DXGI_FORMAT_R32G32_UINT, { a_samples, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            bool                            ok = SUCCEEDED(d->CreateTexture2D(&t, nullptr, &thin)) && SUCCEEDED(d->CreateRenderTargetView(thin.Get(), nullptr, &target.rtv)) && SUCCEEDED(d->CreateShaderResourceView(thin.Get(), nullptr, &target.srv));
+            D3D11_DEPTH_STENCIL_VIEW_DESC   dv{};
             D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-            sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS, sv.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = ms ? 0 : 1;
-            ok = ok && SUCCEEDED(d->CreateShaderResourceView(target.depthTex.Get(), &sv, &target.depthSrv));
+            t.Format = DXGI_FORMAT_R32_TYPELESS, t.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+            dv.Format = DXGI_FORMAT_D32_FLOAT, dv.ViewDimension = ms ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+            sv.Format = DXGI_FORMAT_R32_FLOAT, sv.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = ms ? 0 : 1;
+            ok = ok && SUCCEEDED(d->CreateTexture2D(&t, nullptr, &depth)) && SUCCEEDED(d->CreateDepthStencilView(depth.Get(), &dv, &target.dsv)) && SUCCEEDED(d->CreateShaderResourceView(depth.Get(), &sv, &target.depthSrv));
             t.Format = DXGI_FORMAT_R32G32_FLOAT, t.SampleDesc.Count = 1, t.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            ComPtr<ID3D11Texture2D> road;
             ok = ok && SUCCEEDED(d->CreateTexture2D(&t, nullptr, &road)) && SUCCEEDED(d->CreateRenderTargetView(road.Get(), nullptr, &target.roadRtv)) && SUCCEEDED(d->CreateShaderResourceView(road.Get(), nullptr, &target.roadSrv));
-            t.Format = DXGI_FORMAT_R8G8B8A8_UNORM, t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            picture = {};
-            ok = ok && SUCCEEDED(d->CreateTexture2D(&t, nullptr, &picture.texture)) && SUCCEEDED(d->CreateShaderResourceView(picture.texture.Get(), nullptr, &picture.srv));
+            for (auto& s : sheets) {
+                t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                ok = ok && SUCCEEDED(d->CreateTexture2D(&t, nullptr, &s.color)) && SUCCEEDED(d->CreateRenderTargetView(s.color.Get(), nullptr, &s.colorRtv)) && SUCCEEDED(d->CreateShaderResourceView(s.color.Get(), nullptr, &s.srv));
+                t.Format = DXGI_FORMAT_R32_FLOAT;
+                ok = ok && SUCCEEDED(d->CreateTexture2D(&t, nullptr, &s.depth)) && SUCCEEDED(d->CreateRenderTargetView(s.depth.Get(), nullptr, &s.depthRtv)) && SUCCEEDED(d->CreateShaderResourceView(s.depth.Get(), nullptr, &s.depthSrv));
+            }
             if (!ok) {
-                target = {}, picture = {};
+                target = {};
+                for (auto& s : sheets) s = {};
                 return false;
             }
             target.width = w, target.height = h, target.samples = a_samples;
@@ -652,11 +886,13 @@ namespace Render
             ComPtr<ID3D11GeometryShader>      gs;
             ComPtr<ID3D11HullShader>          hs;
             ComPtr<ID3D11DomainShader>        ds;
-            ComPtr<ID3D11ShaderResourceView>  psSrv[11], vsSrv[3];
-            ComPtr<ID3D11SamplerState>        sampler;
+            ComPtr<ID3D11ShaderResourceView>  psSrv[13], vsSrv[3], vsLow[3], vsRim;
+            ComPtr<ID3D11SamplerState>        sampler[2], vsSampler[2];
             ComPtr<ID3D11RasterizerState>     raster;
             D3D11_VIEWPORT                    views[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
             UINT                              viewCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            D3D11_RECT                        scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            UINT                              scissorCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             ComPtr<ID3D11RenderTargetView>    rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
             ComPtr<ID3D11DepthStencilView>    dsv;
             ComPtr<ID3D11BlendState>          blend;
@@ -670,22 +906,22 @@ namespace Render
                 c->IAGetVertexBuffers(0, 2, vb[0].GetAddressOf(), stride, offset), c->IAGetIndexBuffer(&ib, &ibFormat, &ibOffset);
                 c->VSGetShader(&vs, nullptr, nullptr), c->PSGetShader(&ps, nullptr, nullptr), c->GSGetShader(&gs, nullptr, nullptr), c->HSGetShader(&hs, nullptr, nullptr), c->DSGetShader(&ds, nullptr, nullptr);
                 c->VSGetConstantBuffers(0, 4, vsCb[0].GetAddressOf()), c->PSGetConstantBuffers(0, 4, psCb[0].GetAddressOf());
-                c->PSGetShaderResources(0, 11, psSrv[0].GetAddressOf()), c->VSGetShaderResources(6, 3, vsSrv[0].GetAddressOf()), c->PSGetSamplers(0, 1, &sampler);
-                c->RSGetState(&raster), c->RSGetViewports(&viewCount, views);
+                c->PSGetShaderResources(0, 13, psSrv[0].GetAddressOf()), c->VSGetShaderResources(6, 3, vsSrv[0].GetAddressOf()), c->VSGetShaderResources(1, 3, vsLow[0].GetAddressOf()), c->VSGetShaderResources(10, 1, &vsRim), c->VSGetSamplers(0, 2, vsSampler[0].GetAddressOf()), c->PSGetSamplers(0, 2, sampler[0].GetAddressOf());
+                c->RSGetState(&raster), c->RSGetViewports(&viewCount, views), c->RSGetScissorRects(&scissorCount, scissors);
                 c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv[0].GetAddressOf(), &dsv), c->OMGetBlendState(&blend, factor, &mask), c->OMGetDepthStencilState(&depth, &ref);
                 c->HSSetShader(nullptr, nullptr, 0), c->DSSetShader(nullptr, nullptr, 0), c->GSSetShader(nullptr, nullptr, 0);
             }
             ~Backup()
             {
-                ID3D11ShaderResourceView* none[11]{};
-                c->PSSetShaderResources(0, 11, none);
+                ID3D11ShaderResourceView* none[13]{};
+                c->PSSetShaderResources(0, 13, none);
                 c->IASetInputLayout(layout.Get()), c->IASetPrimitiveTopology(topology);
                 c->IASetVertexBuffers(0, 2, vb[0].GetAddressOf(), stride, offset), c->IASetIndexBuffer(ib.Get(), ibFormat, ibOffset);
                 c->VSSetShader(vs.Get(), nullptr, 0), c->PSSetShader(ps.Get(), nullptr, 0), c->GSSetShader(gs.Get(), nullptr, 0), c->HSSetShader(hs.Get(), nullptr, 0), c->DSSetShader(ds.Get(), nullptr, 0);
                 c->VSSetConstantBuffers(0, 4, vsCb[0].GetAddressOf()), c->PSSetConstantBuffers(0, 4, psCb[0].GetAddressOf());
                 c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtv[0].GetAddressOf(), dsv.Get());
-                c->PSSetShaderResources(0, 11, psSrv[0].GetAddressOf()), c->VSSetShaderResources(6, 3, vsSrv[0].GetAddressOf()), c->PSSetSamplers(0, 1, sampler.GetAddressOf());
-                c->RSSetState(raster.Get()), c->RSSetViewports(viewCount, views);
+                c->PSSetShaderResources(0, 13, psSrv[0].GetAddressOf()), c->VSSetShaderResources(6, 3, vsSrv[0].GetAddressOf()), c->VSSetShaderResources(1, 3, vsLow[0].GetAddressOf()), c->VSSetShaderResources(10, 1, vsRim.GetAddressOf()), c->VSSetSamplers(0, 2, vsSampler[0].GetAddressOf()), c->PSSetSamplers(0, 2, sampler[0].GetAddressOf());
+                c->RSSetState(raster.Get()), c->RSSetViewports(viewCount, views), c->RSSetScissorRects(scissorCount, scissors);
                 c->OMSetBlendState(blend.Get(), factor, mask), c->OMSetDepthStencilState(depth.Get(), ref);
             }
         };
@@ -712,9 +948,9 @@ namespace Render
 
         void Fill(ID3D11DeviceContext* c, const Loaded& a_land)
         {
-            const auto& o = job.order;
+            const auto& o = *on.order;
             const auto& l = o.look;
-            const auto& s = job.list.sun;
+            const auto& s = on.list->sun;
             const float px = o.view.Scale();
             Constants   k{};
             std::memcpy(k.row0, o.rows, sizeof(o.rows));
@@ -722,7 +958,12 @@ namespace Render
             k.road[0] = std::max(l.roads - 1.0f, 0.0f) * 150.0f, k.road[1] = std::max(2.5f / px - 30.0f, 0.0f), k.road[3] = l.roads > 0.0f && std::ranges::any_of(o.world->lands, [](const auto& w) { return w->roadCorners > 0; }) ? 1.0f : 0.0f;  // (over a pixel far out the ground rises more than close by)
             k.snowMap[0] = static_cast<float>(a_land.x) * kCell, k.snowMap[1] = static_cast<float>(a_land.y) * kCell, k.snowMap[2] = 1.0f / World::kStep, k.snowMap[3] = static_cast<float>(kRim) / kCell;
             std::copy_n(s.x, 4, k.sunX), std::copy_n(s.y, 4, k.sunY), std::copy_n(s.z, 4, k.sunZ);
-            std::copy_n(l.sun, 3, k.sunDir), k.sunDir[3] = l.night, k.around[0] = l.sea ? 1.0f : 0.0f;
+            std::copy_n(l.sun, 3, k.sunDir), k.sunDir[3] = l.night, k.around[0] = l.sea ? 1.0f : 0.0f, k.around[1] = l.colours, k.around[2] = l.moods ? 1.0f : 0.0f;
+            std::copy_n(l.tint, 4, k.tint);
+            const Axes a(o.view);
+            for (int i = 0; i < 3; ++i) k.stepX[i] = a.right[i] / px, k.stepY[i] = -a.up[i] / px, k.stepZ[i] = a.into[i] / o.depth;
+            k.stepX[3] = 1.0f / px;
+            if (o.world->lands.size() == 1 && l.moods) std::copy_n(a_land.air, 4, k.air);
             k.sunLook[0] = l.shadows, k.sunLook[1] = 2.0f * s.half / static_cast<float>(kSunSize), k.sunLook[2] = 1.0f / static_cast<float>(kSunSize), k.sunLook[3] = l.smooth ? 1.0f : 0.0f;
             Put(c, r.cb.Get(), &k, sizeof(k));
         }
@@ -731,27 +972,50 @@ namespace Render
         void Of(ID3D11DeviceContext* c, const Loaded& a_land)
         {
             Fill(c, a_land);
-            c->PSSetShaderResources(9, 1, a_land.snow.GetAddressOf()), c->PSSetShaderResources(10, 1, a_land.rim.GetAddressOf());
+            c->VSSetShaderResources(10, 1, a_land.rim.GetAddressOf());
+            c->PSSetShaderResources(9, 1, a_land.snow.GetAddressOf()), c->PSSetShaderResources(10, 1, a_land.rim.GetAddressOf()), c->PSSetShaderResources(11, 1, a_land.hues.GetAddressOf()), c->PSSetShaderResources(12, 1, a_land.mood.GetAddressOf());
         }
 
-        void Calls(ID3D11DeviceContext* c, const List& a_list, Vessel& a_in, bool a_sun)
+        // the instances onto the GPU
+        bool Pour(ID3D11Device* d, ID3D11DeviceContext* c, const List& a_list, Vessel& a_in)
         {
-            if (a_list.calls.empty()) return;
-            if (job.fresh) {
-                D3D11_MAPPED_SUBRESOURCE m{};
-                if (FAILED(c->Map(a_in.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-                std::memcpy(m.pData, a_list.data.data(), a_list.data.size() * sizeof(Instance));
-                c->Unmap(a_in.buffer.Get(), 0);
-            }
+            if (a_list.data.empty()) return true;
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (!Room(d, a_in, a_list.data.size()) || FAILED(c->Map(a_in.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
+            std::memcpy(m.pData, a_list.data.data(), a_list.data.size() * sizeof(Instance));
+            c->Unmap(a_in.buffer.Get(), 0);
+            return true;
+        }
+
+        // the same a part at a time, a megabyte a frame; true: all of it is there
+        bool PourOn(ID3D11Device* d, ID3D11DeviceContext* c, const List& a_list, Vessel& a_in, std::size_t& a_done, bool a_all)
+        {
+            if (a_done >= a_list.data.size()) return true;
+            if (a_done == 0 && !Room(d, a_in, a_list.data.size())) return false;
+            const auto               n = std::min(a_list.data.size() - a_done, a_all ? a_list.data.size() : std::size_t{ 16384 });
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (FAILED(c->Map(a_in.buffer.Get(), 0, a_done ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
+            std::memcpy(static_cast<Instance*>(m.pData) + a_done, a_list.data.data() + a_done, n * sizeof(Instance));
+            c->Unmap(a_in.buffer.Get(), 0);
+            return (a_done += n) >= a_list.data.size();
+        }
+
+        // from a call on, until so many triangles are drawn; the next one
+        std::size_t Calls(ID3D11DeviceContext* c, const List& a_list, Vessel& a_in, bool a_sun, std::size_t a_from = 0, std::size_t a_most = ~std::size_t{})
+        {
+            if (a_from >= a_list.calls.size()) return a_from;
             constexpr UINT          kStride[2]{ 8, sizeof(Instance) }, kOffset[2]{};
             c->IASetInputLayout(r.layout.Get());
             std::uint32_t kind = ~0u, land = ~0u;
             const Shapes* of = nullptr;
             int           wide = -1;
-            for (const auto& call : a_list.calls) {
+            std::size_t   next = a_from;
+            for (std::size_t drawn = 0; next < a_list.calls.size() && drawn < a_most; ++next) {
+                const auto& call = a_list.calls[next];
+                drawn += static_cast<std::size_t>(call.corners) / 3 * call.count + 1500;  // (a call costs something too)
                 if (call.land != land) {
                     land = call.land;
-                    if (!a_sun) Of(c, *job.order.world->lands[land]);
+                    if (!a_sun) Of(c, *on.order->world->lands[land]), kind = ~0u;
                 }
                 if (call.of != of || call.wide != (wide > 0)) wide = -1;
                 if (call.of != of) {
@@ -762,15 +1026,16 @@ namespace Render
                 if (wide < 0) wide = call.wide, c->IASetIndexBuffer(of->corners[wide].Get(), wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
                 if (!a_sun && call.kind != kind) {
                     kind = call.kind;
-                    const float v[4]{ static_cast<float>(kind) };
+                    const float v[4]{ static_cast<float>(kind), static_cast<float>(land) };
                     Put(c, r.kindCb.Get(), v, sizeof(v));
-                    c->OMSetDepthStencilState(r.depth.Get(), kind == World::kWater ? 0 : 1);
+                    c->OMSetDepthStencilState(r.depth.Get(), 0);
                 }
                 c->DrawIndexedInstanced(call.corners, call.count, call.first, call.base, call.from);
             }
+            return next;
         }
 
-        void Land(ID3D11Device* d, ID3D11DeviceContext* c, const Loaded& w, const std::vector<std::int32_t>& list)
+        void Land(ID3D11Device* d, ID3D11DeviceContext* c, const Loaded& w, std::size_t a_which, const std::vector<std::int32_t>& list)
         {
             if (list.empty()) return;
             if (list.size() / 2 > r.cellRoom) {
@@ -782,9 +1047,11 @@ namespace Render
                 if (FAILED(d->CreateBuffer(&b, nullptr, &r.cells)) || FAILED(d->CreateShaderResourceView(r.cells.Get(), &s, &r.cellsSrv))) { r.cellRoom = 0; return; }
             }
             Of(c, w);
+            const float what[4]{ 1.0f, static_cast<float>(a_which) };
+            Put(c, r.kindCb.Get(), what, sizeof(what));
             Put(c, r.cells.Get(), list.data(), list.size() * 4);
             // about a point a pixel, and triangles of a few: it is the points that are lit
-            const float scale = job.order.view.Scale();
+            const float scale = on.order->view.Scale();
             int         level = 0, stride = 0;
             while (level + 1 < World::kLevels && World::kStep * static_cast<float>(1 << level) * scale < 0.75f) ++level;
             const float step = World::kStep * static_cast<float>(1 << level);
@@ -821,19 +1088,19 @@ namespace Render
             // first the roads into their mask (a pixel: covered, the road's height - the upper of two), exact at any zoom
             const float none[4]{ 0.0f, -1.0e6f };
             c->ClearRenderTargetView(target.roadRtv.Get(), none);
-            if (job.order.look.roads > 0.0f) {
+            if (on.order->look.roads > 0.0f) {
                 constexpr UINT kStride = 12, kOffset = 0;
                 c->IASetInputLayout(r.roadLayout.Get());
                 c->VSSetShader(r.vsRoad.Get(), nullptr, 0), c->PSSetShader(r.psRoad.Get(), nullptr, 0);
                 c->OMSetRenderTargets(1, target.roadRtv.GetAddressOf(), nullptr);
                 c->OMSetBlendState(r.most.Get(), nullptr, ~0u);
                 // far out, where a road is hardly a pixel wide, wider: the same again a little to every side
-                const float by = std::clamp((0.03f - job.order.view.Scale()) * 60.0f, 0.0f, 1.2f);
+                const float by = std::clamp((0.03f - on.order->view.Scale()) * 60.0f, 0.0f, 1.2f);
                 for (int i = 0; i < (by > 0.1f ? 5 : 1); ++i) {
                     auto aside = a_all;
                     aside.TopLeftX += i == 1 ? by : i == 2 ? -by : 0.0f, aside.TopLeftY += i == 3 ? by : i == 4 ? -by : 0.0f;
                     c->RSSetViewports(1, &aside);
-                    for (const auto& w : job.order.world->lands) {
+                    for (const auto& w : on.order->world->lands) {
                         if (!w->roadCorners) continue;
                         c->IASetVertexBuffers(0, 1, w->roads.GetAddressOf(), &kStride, &kOffset);
                         c->Draw(w->roadCorners, 0);
@@ -841,97 +1108,399 @@ namespace Render
                 }
                 c->RSSetViewports(1, &a_all);
             }
-            // the sea, all the way out: what there is of the map is drawn over it
-            c->OMSetRenderTargets(1, target.rtv.GetAddressOf(), nullptr), c->OMSetBlendState(r.plain.Get(), nullptr, ~0u);
-            c->IASetInputLayout(nullptr);
-            c->VSSetShader(r.vsAll.Get(), nullptr, 0), c->PSSetShader(r.psSea.Get(), nullptr, 0);
-            c->Draw(3, 0);
-            c->ClearDepthStencilView(target.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+            constexpr float kNothing[4]{};
+            c->ClearRenderTargetView(target.rtv.Get(), kNothing);
+            c->ClearDepthStencilView(target.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         }
 
-        void Finish(ID3D11DeviceContext* c)
+        // the states all of it is drawn with; a part of the picture, a little more than is wanted of it
+        void Begin(ID3D11DeviceContext* c)
         {
-            const auto& o = job.order;
-            if (o.look.shadows > 0.0f) {
-                const float px = o.view.Scale(), ring = std::clamp(16.0f * px, 1.2f, 4.0f), k[4]{ ring, ring / px, o.depth, 0.0f };
-                Put(c, r.shadeCb.Get(), k, sizeof(k));
-                c->OMSetRenderTargets(1, target.rtv.GetAddressOf(), target.dsvRead.Get());
-                c->OMSetBlendState(r.times.Get(), nullptr, ~0u), c->OMSetDepthStencilState(r.corners.Get(), 1);
-                c->IASetInputLayout(nullptr);
-                c->VSSetShader(r.vsAll.Get(), nullptr, 0), c->PSSetShader(r.psShade[target.samples > 1].Get(), nullptr, 0);
-                c->PSSetConstantBuffers(2, 1, r.shadeCb.GetAddressOf());
-                c->PSSetShaderResources(target.samples > 1 ? 3 : 4, 1, target.depthSrv.GetAddressOf());
-                c->Draw(3, 0);
-                ID3D11ShaderResourceView* none = nullptr;
-                c->PSSetShaderResources(target.samples > 1 ? 3 : 4, 1, &none);
-            }
-            if (target.samples > 1) c->ResolveSubresource(picture.texture.Get(), 0, target.color.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-            else c->CopyResource(picture.texture.Get(), target.color.Get());
-            picture.world = o.world->id, picture.view = o.view, picture.look = o.look;
-            ++stats.pictures;
-            stats.triangles = job.list.things.triangles + job.list.shadows.triangles;
-            stats.calls = job.list.things.calls.size() + job.list.shadows.calls.size();
-        }
-
-        void Draw(ID3D11Device* d, ID3D11DeviceContext* c)
-        {
-            const Backup         backup(c);
-            const D3D11_VIEWPORT all{ 0.0f, 0.0f, job.order.view.width, job.order.view.height, 0.0f, 1.0f }, light{ 0.0f, 0.0f, static_cast<float>(kSunSize), static_cast<float>(kSunSize), 0.0f, 1.0f };
-            Fill(c, *job.order.world->lands.front());
+            const D3D11_VIEWPORT all{ 0.0f, 0.0f, on.order->view.width, on.order->view.height, 0.0f, 1.0f };
+            Fill(c, *on.order->world->lands.front());
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c->VSSetConstantBuffers(0, 1, r.cb.GetAddressOf()), c->PSSetConstantBuffers(0, 1, r.cb.GetAddressOf()), c->PSSetConstantBuffers(1, 1, r.kindCb.GetAddressOf());
             c->OMSetBlendState(r.plain.Get(), nullptr, ~0u);
-            if (job.fresh && job.list.drawSun) {
-                ID3D11ShaderResourceView* none[11]{};
-                c->PSSetShaderResources(0, 11, none);
-                c->ClearDepthStencilView(r.sunDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-                c->RSSetViewports(1, &light), c->RSSetState(r.sunRaster.Get());
-                c->OMSetRenderTargets(0, nullptr, r.sunDsv.Get()), c->OMSetDepthStencilState(r.depth.Get(), 0);
-                c->VSSetShader(r.vsSun.Get(), nullptr, 0), c->PSSetShader(nullptr, nullptr, 0);
-                Calls(c, job.list.shadows, shadowsIn, true);
+            c->RSSetViewports(1, &all), c->RSSetState(r.raster.Get()), c->RSSetScissorRects(1, &on.clip);
+        }
+
+        // the light's map: on from where it was left; true: all of it is there
+        bool Shadows(ID3D11DeviceContext* c, SunMap& a_map, Vessel& a_in, std::size_t a_most = ~std::size_t{})
+        {
+            const auto& list = on.list->shadows;
+            if (Same(a_map.held, on.list->sun)) return true;
+            Begin(c);
+            const D3D11_VIEWPORT      light{ 0.0f, 0.0f, static_cast<float>(kSunSize), static_cast<float>(kSunSize), 0.0f, 1.0f };
+            ID3D11ShaderResourceView* none[13]{};
+            c->PSSetShaderResources(0, 13, none);
+            if (!Same(a_map.begun, on.list->sun)) c->ClearDepthStencilView(a_map.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0), a_map.begun = on.list->sun, a_map.held = {}, a_map.next = 0;
+            c->RSSetViewports(1, &light), c->RSSetState(r.sunRaster.Get());
+            c->OMSetRenderTargets(0, nullptr, a_map.dsv.Get()), c->OMSetDepthStencilState(r.depth.Get(), 0);
+            c->VSSetShader(r.vsSun.Get(), nullptr, 0), c->PSSetShader(nullptr, nullptr, 0);
+            const auto from = std::exchange(a_map.next, Calls(c, list, a_in, true, a_map.next, a_most));
+            for (auto i = from; i < a_map.next; ++i) stats.triangles += static_cast<std::size_t>(list.calls[i].corners) / 3 * list.calls[i].count, ++stats.calls;
+            if (a_map.next < list.calls.size()) return false;
+            a_map.held = on.list->sun, a_map.begun = {};
+            return true;
+        }
+
+        // where on the screen a land may be seen
+        D3D11_RECT Seen(const Loaded& w, const View& v, const D3D11_RECT& a_in)
+        {
+            float      box[4]{ 1.0e9f, 1.0e9f, -1.0e9f, -1.0e9f };
+            for (const int x : { w.x - 1, w.x + w.wide + 1 }) for (const int y : { w.y - 1, w.y + w.high + 1 }) for (const float z : { std::min(w.lowest, -14000.0f) - 3000.0f, w.highest + w.far_ }) {
+                float sx, sy;
+                v.ToScreen(static_cast<float>(x) * kCell, static_cast<float>(y) * kCell, z, sx, sy);
+                box[0] = std::min(box[0], sx), box[1] = std::min(box[1], sy), box[2] = std::max(box[2], sx), box[3] = std::max(box[3], sy);
             }
-            c->RSSetViewports(1, &all), c->RSSetState(r.raster.Get());
+            const auto in = [](float a, LONG from, LONG to) { return static_cast<LONG>(std::clamp(a, static_cast<float>(from), static_cast<float>(to))); };
+            return { in(box[0] - 2.0f, a_in.left, a_in.right), in(box[1] - 2.0f, a_in.top, a_in.bottom), in(box[2] + 3.0f, a_in.left, a_in.right), in(box[3] + 3.0f, a_in.top, a_in.bottom) };
+        }
+
+        // a_want of the picture into the sheet; on: the list, a little more of it than that
+        void Paint(ID3D11Device* d, ID3D11DeviceContext* c, Job& j, SunMap& a_map, Sheet& a_to, const D3D11_RECT& a_clip, const D3D11_RECT& a_want)
+        {
+            on = { &j.order, &j.list, a_clip };
+            const auto&          o = j.order;
+            const auto&          lands = o.world->lands;
+            const D3D11_VIEWPORT all{ 0.0f, 0.0f, o.view.width, o.view.height, 0.0f, 1.0f };
+            stats.triangles += j.list.things.triangles, stats.calls += j.list.things.calls.size();
+            if (o.look.shadows > 0.0f) Shadows(c, a_map, j.shadows);
+            Begin(c);
+            // what is where
             Base(c, all);
             c->OMSetRenderTargets(1, target.rtv.GetAddressOf(), target.dsv.Get()), c->OMSetBlendState(r.plain.Get(), nullptr, ~0u);
-            c->PSSetShaderResources(0, 1, target.roadSrv.GetAddressOf()), c->PSSetShaderResources(5, 1, r.sunSrv.GetAddressOf());
-            c->PSSetSamplers(0, 1, r.compare.GetAddressOf());
             c->VSSetShader(r.vs.Get(), nullptr, 0), c->PSSetShader(r.ps.Get(), nullptr, 0);
-            Calls(c, job.list.things, thingsIn, false);
-            for (std::size_t k = 0; k < job.order.world->lands.size(); ++k) Land(d, c, *job.order.world->lands[k], job.list.cells[k]);
-            Finish(c);
-            job.fresh = false;
+            Calls(c, j.list.things, j.things, false);
+            for (std::size_t k = 0; k < lands.size(); ++k) Land(d, c, *lands[k], k, j.list.cells[k]);
+            // its colours: the sea all the way out, then each land's
+            ID3D11RenderTargetView* const   to[2]{ a_to.colorRtv.Get(), a_to.depthRtv.Get() };
+            ID3D11ShaderResourceView* const from[3]{ target.roadSrv.Get(), target.srv.Get(), target.depthSrv.Get() };
+            c->OMSetRenderTargets(2, to, nullptr), c->OMSetDepthStencilState(nullptr, 0);
+            c->IASetInputLayout(nullptr), c->VSSetShader(r.vsAll.Get(), nullptr, 0), c->PSSetShader(r.psSea.Get(), nullptr, 0);
+            c->RSSetScissorRects(1, &a_want);
+            ID3D11SamplerState* const samplers[2]{ r.compare.Get(), r.wrap.Get() };
+            c->PSSetShaderResources(0, 3, from), c->PSSetShaderResources(3, 1, r.grain.GetAddressOf()), c->PSSetShaderResources(5, 1, a_map.srv.GetAddressOf()), c->PSSetSamplers(0, 2, samplers);
+            Fill(c, *lands.front());
+            c->Draw(3, 0);
+            c->OMSetBlendState(r.onSea.Get(), nullptr, ~0u);
+            c->PSSetShader(r.psColour[target.samples >= 4 ? 2 : target.samples == 2 ? 1 : 0].Get(), nullptr, 0), c->PSSetConstantBuffers(2, 1, r.shadeCb.GetAddressOf());
+            std::vector<std::uint8_t> there(lands.size());
+            for (const auto& call : j.list.things.calls) there[call.land] = 1;
+            for (std::size_t k = 0; k < lands.size(); ++k) {
+                if (!there[k] && j.list.cells[k].empty()) continue;
+                const auto seen = Seen(*lands[k], o.view, a_want);
+                if (seen.right <= seen.left || seen.bottom <= seen.top) continue;
+                const float px = o.view.Scale(), ring = std::clamp(16.0f * px, 1.2f, 4.0f), v[4]{ ring, ring / px, o.depth, static_cast<float>(k) };
+                Put(c, r.shadeCb.Get(), v, sizeof(v));
+                Of(c, *lands[k]);
+                c->RSSetScissorRects(1, &seen);
+                c->Draw(3, 0);
+            }
+            ID3D11ShaderResourceView* none[6]{};
+            c->PSSetShaderResources(0, 6, none), c->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+
+        D3D11_RECT Whole(const View& v) { return { 0, 0, static_cast<LONG>(v.width), static_cast<LONG>(v.height) }; }
+
+        void Name(Sheet& a_to, const Order& a_o, const Sun& a_sun)  // what it shows now
+        {
+            a_to.world = a_o.world->id, a_to.view = a_o.view, a_to.look = a_o.look, a_to.sun = a_sun;
+            if (on.list == &job.list) a_to.scale = job.list.order.view.Scale();
+            front = &a_to == &sheets[1];
+        }
+
+        bool Ready(ID3D11Device* d, ID3D11DeviceContext* c, Job& j)
+        {
+            if (j.fresh && (!Pour(d, c, j.list.things, j.things) || !Pour(d, c, j.list.shadows, j.shadows))) return false;
+            j.fresh = false;
+            return true;
+        }
+
+        // of the maps there are, the finest that covers a view
+        SunMap* Best(const Scene& w, const View& v, const Look& l)
+        {
+            const float top = Largest(w);
+            SunMap*     best = nullptr;
+            for (auto& m : suns) {
+                if (!m.srv || !Like(m.held, w, l) || (best && best->held.half <= m.held.half)) continue;
+                float       at[3];
+                const float need = Needed(v, job.list.low, job.list.high, at);
+                if (m.held.half >= top || Aside(m.held, at) + need <= m.held.half) best = &m;
+            }
+            return best;
+        }
+
+        // The maps that will be wanted, made one after another and each a part at a time. a_must: this view's, now
+        void Lights(ID3D11Device* d, ID3D11DeviceContext* c, const std::shared_ptr<Scene>& w, const View& a_now, const View& a_goal, const Look& a_look, std::size_t a_most, bool a_must, bool a_moves = false)
+        {
+            struct Want { float half, at[3], room; };  // room: how far aside the middle may be
+            std::vector<Want> wants;
+            const float       top = Largest(*w), low = job.list.low, high = job.list.high;
+            const auto        want = [&](const View& v, float a_times) {
+                Want        n{};
+                const float need = Needed(v, low, high, n.at);
+                n.half = kLeastHalf;
+                while (n.half < need * 1.15f) n.half *= 2.0f;
+                n.half *= a_times;
+                if (n.half < kLeastHalf || n.half >= top || wants.size() >= 4 || std::ranges::any_of(wants, [&](const Want& o) { return o.half == n.half; })) return;
+                n.room = std::max(n.half - need * 1.05f, n.half * 0.12f);
+                if (a_times < 1.0f) n.room = n.half * 0.4f;
+                wants.push_back(n);
+            };
+            if (!a_must && std::abs(a_goal.range / a_now.range - 1.0f) > 0.15f) want(a_goal, 1.0f);
+            want(a_now, 1.0f);
+            const auto& b = w->box;
+            if (wants.size() < 4) wants.push_back({ top, { (b[0] + b[2]) * 0.5f, (b[1] + b[3]) * 0.5f, (low + high) * 0.5f }, 1.0e9f });
+            if (!a_moves) want(a_now, 2.0f), want(a_now, 0.5f);  // (these once it rests)
+            const auto rank = [&](const Sun& s) {
+                if (!Like(s, *w, a_look)) return Same(s, Shown().sun) ? 100 : 101;
+                for (int i = 0; i < static_cast<int>(wants.size()); ++i) if (s.half == wants[static_cast<std::size_t>(i)].half && Aside(s, wants[static_cast<std::size_t>(i)].at) <= wants[static_cast<std::size_t>(i)].room) return i;
+                return 50;
+            };
+            for (int turns = 0; turns < (a_must ? 6 : 1); ++turns) {
+                if (a_must && Best(*w, a_now, a_look)) return;
+                if (castWaiting) {
+                    std::unique_lock guard(castLock);
+                    if (a_must) {
+                        const auto start = Clock::now();
+                        castDone.wait_for(guard, std::chrono::milliseconds(1000), [] { return castChosen.has_value(); });
+                        stats.waitMs += static_cast<float>(MsSince(start));
+                    }
+                    if (castChosen) {
+                        stats.chooseSunMs = castChosen->ms;
+                        cast.order.world = castChosen->world, cast.list.sun = castChosen->sun, cast.list.shadows = std::move(castChosen->list);
+                        casting = true, castWaiting = false, castPoured = 0;
+                        castChosen.reset();
+                    }
+                }
+                if (casting && !Like(cast.list.sun, *w, a_look)) casting = false;  // another light, or world, by now
+                if (casting && PourOn(d, c, cast.list.shadows, cast.shadows, castPoured, a_must)) {
+                    const Backup backup(c);
+                    cast.order.view = a_now, cast.order.look = a_look;
+                    Project(cast.order);
+                    on = { &cast.order, &cast.list, Whole(a_now) };
+                    if (Shadows(c, spare, cast.shadows, a_must ? ~std::size_t{} : a_most)) {
+                        SunMap* to = &suns[0];
+                        for (auto& m : suns) if (m.srv && rank(m.held) > rank(to->held)) to = &m;
+                        std::swap(*to, spare);
+                        spare.held = spare.begun = {}, casting = false;
+                    }
+                }
+                if (!casting) cast.order.world.reset();
+                if (casting || castWaiting) continue;
+                const auto room = std::min(static_cast<std::ptrdiff_t>(wants.size()), std::ranges::count_if(suns, [](const SunMap& m) { return m.srv != nullptr; }));
+                for (int i = 0; i < static_cast<int>(room); ++i) {
+                    if (std::ranges::any_of(suns, [&](const SunMap& m) { return rank(m.held) == i; })) continue;
+                    Cast  o;
+                    auto& s = o.sun;
+                    o.world = w;
+                    s.world = w->id, s.trees = a_look.trees, s.plants = a_look.plants, s.half = s.reach = wants[static_cast<std::size_t>(i)].half, s.low = low, s.high = high;
+                    std::copy_n(a_look.sun, 3, s.dir);
+                    Place(s, wants[static_cast<std::size_t>(i)].at);
+                    {
+                        std::scoped_lock guard(castLock);
+                        castChosen.reset(), castAsked = std::move(o);
+                    }
+                    castWaiting = true;
+                    castWake.notify_one();
+                    break;
+                }
+            }
+        }
+
+        // all of it
+        bool Draw(ID3D11Device* d, ID3D11DeviceContext* c, SunMap& a_map)
+        {
+            auto& j = job;
+            if (!Ready(d, c, j)) return false;
+            const Backup backup(c);
+            auto&        to = sheets[1 - front];
+            const auto   all = Whole(j.order.view);
+            j.list.sun = a_map.held;
+            Paint(d, c, j, a_map, to, all, all);
+            Name(to, j.order, j.list.sun);
+            return true;
+        }
+
+        // px the picture has gone when the view goes from one to the other; false: not by whole ones, or not the same picture
+        bool Gone(const View& a_from, const View& a_to, int& a_x, int& a_y)
+        {
+            if (!SameWay(a_from, a_to) || !Close(a_from, a_to) || a_from.width != a_to.width || a_from.height != a_to.height) return false;
+            const Axes   a(a_to);
+            const double s = a_to.Scale(), dx = static_cast<double>(a_to.x) - a_from.x, dy = static_cast<double>(a_to.y) - a_from.y, dz = static_cast<double>(a_to.z) - a_from.z;
+            const double x = -(a.right[0] * dx + a.right[1] * dy) * s, y = (a.up[0] * dx + a.up[1] * dy + a.up[2] * dz) * s;
+            if (std::abs(x) > 1.0e6 || std::abs(y) > 1.0e6 || std::abs(x - std::round(x)) > 0.03 || std::abs(y - std::round(y)) > 0.03) return false;
+            a_x = static_cast<int>(std::lround(x)), a_y = static_cast<int>(std::lround(y));
+            return true;
+        }
+
+        // a part of the picture that has come into sight, as fine as the rest of it
+        bool Strip(ID3D11Device* d, ID3D11DeviceContext* c, const Order& a_o, Sun a_sun, Sheet& a_to, const D3D11_RECT& a_want)
+        {
+            constexpr LONG kMore = 8;  // px: a pixel's shade looks at those round it
+            auto&          j = strip;
+            const auto&    v = a_o.view;
+            const auto     whole = Whole(v);
+            const D3D11_RECT clip{ std::max(a_want.left - kMore, 0L), std::max(a_want.top - kMore, 0L), std::min(a_want.right + kMore, whole.right), std::min(a_want.bottom + kMore, whole.bottom) };
+            const Edges    e{ static_cast<float>(clip.left) / v.width * 2.0f - 1.0f, 1.0f - static_cast<float>(clip.bottom) / v.height * 2.0f, static_cast<float>(clip.right) / v.width * 2.0f - 1.0f, 1.0f - static_cast<float>(clip.top) / v.height * 2.0f };
+            const unsigned grows = (a_o.look.trees ? 8u : 0u) | (a_o.look.plants ? 48u : 0u);
+            const auto&    lands = a_o.world->lands;
+            j.order = a_o;
+            j.list.things.data.clear(), j.list.things.calls.clear(), j.list.shadows.data.clear(), j.list.shadows.calls.clear(), j.list.cells.clear();
+            j.list.things.triangles = j.list.shadows.triangles = 0;
+            for (std::uint32_t k = 0; k < lands.size(); ++k) Pick(*lands[k], a_o.rows[0], a_o.rows[1], v.Scale() * a_o.fine, false, 3u | grows | (a_o.look.water ? 4u : 0u), k, j.list.things, e, nullptr, Under(*lands[k], a_o, e, lands[k]->far_, false));
+            Fields(a_o, e, j.list);
+            j.list.sun = a_sun;
+            // a map there is, as fine as the picture's, that has all of this strip
+            auto* map = &stripMap;
+            if (a_o.look.shadows > 0.0f) for (auto& m : suns) {
+                if (m.held.half != a_sun.half || !Like(m.held, *a_o.world, a_o.look)) continue;
+                const Axes a(v);
+                bool       in = true;
+                for (const float x : { e.x0, e.x1 }) for (const float y : { e.y0, e.y1 }) for (const float z : { a_sun.low - 4000.0f, a_sun.high + 8000.0f }) {
+                    const float across = x * v.width * 0.5f / v.Scale(), along = (y * v.height * 0.5f / v.Scale() - a.up[2] * (z - v.z)) / std::max(std::sin(v.tilt), 0.05f);
+                    const float p[3]{ v.x + std::cos(v.yaw) * across + std::sin(v.yaw) * along, v.y - std::sin(v.yaw) * across + std::cos(v.yaw) * along, z };
+                    const auto  far_ = [&](const float (&s)[4]) { return std::abs(s[0] * p[0] + s[1] * p[1] + s[2] * p[2] + s[3]); };
+                    in = in && std::max(far_(m.held.x), far_(m.held.y)) < 0.99f;
+                }
+                if (in) map = &m, j.list.sun = m.held;
+            }
+            if (a_o.look.shadows > 0.0f && map == &stripMap) {
+                // the light's square over it, its texels as they were
+                const float mid = (a_sun.low + a_sun.high) * 0.5f, back = (mid - v.z) / std::max(std::sin(v.tilt), 0.2f) * std::cos(v.tilt);
+                float       at[3]{ 0.0f, 0.0f, mid };
+                v.ToGround(static_cast<float>(clip.left + clip.right) * 0.5f, static_cast<float>(clip.top + clip.bottom) * 0.5f, at[0], at[1]);
+                at[0] -= std::sin(v.yaw) * back, at[1] -= std::cos(v.yaw) * back;
+                Place(j.list.sun, at);
+                const Sweep sweep{ &a_o, e, std::min(a_sun.low, -14000.0f) };
+                for (std::uint32_t k = 0; k < lands.size(); ++k) Pick(*lands[k], j.list.sun.x, j.list.sun.y, static_cast<float>(kSunSize) / (2.0f * j.list.sun.half), true, 3u | grows, k, j.list.shadows, {}, &sweep, Under(*lands[k], a_o, e, lands[k]->far_, true));
+            }
+            if (!Pour(d, c, j.list.things, j.things) || !Pour(d, c, j.list.shadows, j.shadows)) return false;
+            stripMap.held = stripMap.begun = {};
+            Paint(d, c, j, *map, a_to, clip, a_want);
+            return true;
+        }
+
+        // the picture there is, moved to where the view is now
+        bool Move(ID3D11Device* d, ID3D11DeviceContext* c, const std::shared_ptr<Scene>& w, const View& a_now, int dx, int dy)
+        {
+            const Backup backup(c);
+            auto&        from = sheets[front];
+            auto&        to = sheets[1 - front];
+            const LONG   wide = static_cast<LONG>(a_now.width), high = static_cast<LONG>(a_now.height);
+            const D3D11_BOX box{ static_cast<UINT>(std::max(-dx, 0)), static_cast<UINT>(std::max(-dy, 0)), 0, static_cast<UINT>(std::min<LONG>(wide - dx, wide)), static_cast<UINT>(std::min<LONG>(high - dy, high)), 1 };
+            ID3D11ShaderResourceView* none[13]{};
+            c->PSSetShaderResources(0, 13, none), c->OMSetRenderTargets(0, nullptr, nullptr);
+            c->CopySubresourceRegion(to.color.Get(), 0, static_cast<UINT>(std::max(dx, 0)), static_cast<UINT>(std::max(dy, 0)), 0, from.color.Get(), 0, &box);
+            c->CopySubresourceRegion(to.depth.Get(), 0, static_cast<UINT>(std::max(dx, 0)), static_cast<UINT>(std::max(dy, 0)), 0, from.depth.Get(), 0, &box);
+            Order o;
+            o.world = w, o.view = a_now, o.look = from.look, o.fine = std::min(1080.0f / a_now.height, 1.0f);
+            Project(o);
+            // (with what was at the very rim before: its shade knew nothing of what lay beyond)
+            constexpr LONG kRimmed = 5;
+            const LONG     left = std::min<LONG>(dx + kRimmed, wide), right = std::max<LONG>(wide + dx - kRimmed, 0), x0 = dx > 0 ? left : 0, x1 = dx < 0 ? right : wide;
+            if (dx && !Strip(d, c, o, from.sun, to, dx > 0 ? D3D11_RECT{ 0, 0, left, high } : D3D11_RECT{ right, 0, wide, high })) return false;
+            if (dy && !Strip(d, c, o, from.sun, to, dy > 0 ? D3D11_RECT{ x0, 0, x1, std::min<LONG>(dy + kRimmed, high) } : D3D11_RECT{ x0, std::max<LONG>(high + dy - kRimmed, 0), x1, high })) return false;
+            Name(to, o, from.sun);
+            return true;
+        }
+
+        // the weather over the picture there is; the picture alone if it cannot be
+        ID3D11ShaderResourceView* Skies(ID3D11Device* d, ID3D11DeviceContext* c, const Scene& w, const Weather& a_w)
+        {
+            auto& s = skies;
+            const auto& shown = Shown();
+            if (!w.low || !w.moods) return shown.srv.Get();
+            if (!s.srv || s.width != target.width || s.height != target.height) {
+                s.texture.Reset(), s.rtv.Reset(), s.srv.Reset();
+                D3D11_TEXTURE2D_DESC t;
+                shown.color->GetDesc(&t);
+                s.width = target.width, s.height = target.height;
+                if (FAILED(d->CreateTexture2D(&t, nullptr, &s.texture)) || FAILED(d->CreateRenderTargetView(s.texture.Get(), nullptr, &s.rtv)) || FAILED(d->CreateShaderResourceView(s.texture.Get(), nullptr, &s.srv))) s.srv.Reset();
+            }
+            if (!s.srv) return shown.srv.Get();
+            const auto   at = Clock::now();
+            const double dt = std::clamp(std::chrono::duration<double>(at - s.last).count(), 0.0, 0.1), wind = 0.5 + std::clamp(a_w.wind, 0.0f, 1.0f);
+            s.last = at, s.time = std::fmod(s.time + dt, 3600.0);
+            s.clouds = std::fmod(s.clouds + dt * wind * 0.0042, 100.0), s.mist = std::fmod(s.mist + dt * wind * 0.0030, 100.0);  // (100: every layer below is back where it began)
+            s.rain = std::fmod(s.rain + dt * 4.2, 4096.0), s.snow = std::fmod(s.snow + dt * (0.8 + 0.3 * wind), 4096.0);
+            Order o;
+            o.view = shown.view;
+            Project(o);
+            const auto&  v = shown.view;
+            const auto   part = [](double a) { return static_cast<float>(a - std::floor(a)); };
+            SkyConstants k{};
+            std::memcpy(k.rows, o.rows, sizeof(k.rows));
+            k.size[0] = v.width, k.size[1] = v.height, k.size[2] = v.Scale(), k.size[3] = v.height / 1080.0f;
+            k.box[0] = w.box[0], k.box[1] = w.box[1], k.box[2] = 1.0f / (w.box[2] - w.box[0]), k.box[3] = 1.0f / (w.box[3] - w.box[1]);
+            k.here[0] = a_w.x, k.here[1] = a_w.y, k.here[2] = 120000.0f, k.here[3] = a_w.here ? 1.0f : 0.0f;
+            k.now[0] = a_w.clouds, k.now[1] = a_w.mist, k.now[2] = a_w.rain, k.now[3] = a_w.snow;
+            k.calm[0] = a_w.calmClouds, k.calm[1] = a_w.calmMist, k.calm[2] = a_w.much, k.calm[3] = shown.look.night;
+            k.drift[0][0] = part(s.clouds), k.drift[0][1] = part(s.clouds * 0.35), k.drift[0][2] = part(s.clouds * 4.6), k.drift[0][3] = part(s.clouds * 1.9);
+            k.drift[1][0] = part(s.mist), k.drift[1][1] = part(s.mist * -0.4), k.drift[1][2] = part(s.mist * 5.7), k.drift[1][3] = part(s.mist * 0.8);
+            k.fall[0] = static_cast<float>(s.rain), k.fall[1] = static_cast<float>(s.snow), k.fall[2] = static_cast<float>(s.time), k.fall[3] = shown.look.moods ? 1.0f : 0.0f;
+            std::copy_n(shown.look.sun, 3, k.sun), k.sun[3] = shown.look.sea ? 1.0f : 0.0f;
+            k.eye[0] = v.x, k.eye[1] = v.y, k.eye[2] = v.z, k.eye[3] = v.range;
+            const Backup         backup(c);
+            const D3D11_VIEWPORT all{ 0.0f, 0.0f, v.width, v.height, 0.0f, 1.0f };
+            const D3D11_RECT     clip = Whole(v);
+            Put(c, r.skyCb.Get(), &k, sizeof(k));
+            ID3D11ShaderResourceView* const srv[5]{ shown.srv.Get(), r.noise.Get(), w.low.Get(), w.moods.Get(), shown.depthSrv.Get() };
+            ID3D11SamplerState* const       samplers[2]{ r.wrap.Get(), r.edge.Get() };
+            c->OMSetRenderTargets(1, s.rtv.GetAddressOf(), nullptr), c->OMSetBlendState(r.plain.Get(), nullptr, ~0u), c->OMSetDepthStencilState(nullptr, 0);
+            c->RSSetViewports(1, &all), c->RSSetState(r.raster.Get()), c->RSSetScissorRects(1, &clip);
+            c->IASetInputLayout(nullptr), c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c->VSSetShader(r.vsAll.Get(), nullptr, 0), c->PSSetShader(r.psSky.Get(), nullptr, 0);
+            c->PSSetConstantBuffers(0, 1, r.skyCb.GetAddressOf());
+            c->PSSetShaderResources(0, 5, srv), c->PSSetSamplers(0, 2, samplers);
+            c->Draw(3, 0);
+            if (a_w.here && (a_w.rain > 0.0f || a_w.snow > 0.0f)) {  // VSDrop: twice 5000 of the one, then of the other
+                c->VSSetShader(r.vsDrop.Get(), nullptr, 0), c->PSSetShader(r.psDrop.Get(), nullptr, 0);
+                c->VSSetConstantBuffers(0, 1, r.skyCb.GetAddressOf()), c->VSSetShaderResources(1, 3, srv + 1), c->VSSetSamplers(0, 2, samplers);
+                c->OMSetBlendState(r.over.Get(), nullptr, ~0u);
+                c->Draw(a_w.snow > 0.0f ? 120000 : 60000, 0);
+            }
+            return s.srv.Get();
         }
 
         // ---- what is on the screen: chosen for a little more than it, so that it does for the next frames too
-        void Ask(const std::shared_ptr<Scene>& w, const View& a_now, const View& a_goal, float a_vx, float a_vy, const Look& a_look)
+        void Order_(Order o)
         {
-            Order o;
-            o.world = w, o.look = a_look, o.view = a_now;
-            // where the screen will be in a moment
-            o.view.x += a_vx * 0.03f, o.view.y += a_vy * 0.03f;
-            const float more = (1.12f + std::min(std::hypot(a_vx, a_vy) * a_now.Scale() / a_now.height * 0.06f, 0.3f)) * std::clamp(a_goal.range / a_now.range, 1.0f, 1.12f);
-            o.view.range *= more, o.view.width *= more, o.view.height *= more;
             Project(o);
+            waiting = true;
             {
                 std::scoped_lock guard(chooseLock);
                 chosen.reset();
                 asked = std::move(o);
             }
             chooseWake.notify_one();
-            job.waiting = true;
+        }
+
+        void Ask(const std::shared_ptr<Scene>& w, const View& a_now, const View& a_goal, float a_vx, float a_vy, const Look& a_look)
+        {
+            Order o;
+            o.world = w, o.look = a_look, o.view = a_now, o.fine = std::min(1080.0f / a_now.height, 1.0f);
+            // where the screen will be in a moment
+            o.view.x += a_vx * 0.03f, o.view.y += a_vy * 0.03f;
+            const float more = (1.12f + std::min(std::hypot(a_vx, a_vy) * a_now.Scale() / a_now.height * 0.06f, 0.3f)) * std::clamp(a_goal.range / a_now.range, 1.0f, 1.25f);
+            o.view.range *= more, o.view.width *= more, o.view.height *= more;
+            Order_(std::move(o));
         }
 
         // what has been chosen meanwhile taken over; a_wait: until it is there
         bool Take(bool a_wait)
         {
-            if (!job.waiting) return false;
+            if (!waiting) return false;
+            const auto       start = Clock::now();
             std::unique_lock guard(chooseLock);
             if (a_wait) chooseDone.wait_for(guard, std::chrono::milliseconds(1000), [] { return chosen.has_value(); });
+            if (a_wait) stats.waitMs += static_cast<float>(MsSince(start));
             if (!chosen) return false;
+            stats.chooseMs = chosen->ms;
             auto next = std::move(*chosen);
             chosen.reset();
-            job.waiting = false;
-            if (job.fresh && job.list.drawSun && !next.drawSun && next.sun.world == job.list.sun.world) next.drawSun = true, next.shadows = std::move(job.list.shadows);  // (never drawn: still to be)
+            waiting = false;
             job.list = std::move(next), job.fresh = true;
             return true;
         }
@@ -961,6 +1530,9 @@ namespace Render
                 if (k.Disjoint || !k.Frequency || to < from) continue;
                 const float ms = static_cast<float>(static_cast<double>(to - from) * 1000.0 / static_cast<double>(k.Frequency));
                 stats.gpuMs = ms;
+                if (q.kind && spent[2 - q.kind].size() < 200000) spent[2 - q.kind].push_back(ms);
+                if (q.kind == 1) stats.stripMost = std::max(stats.stripMost, ms);
+                if (q.kind == 2) stats.wholeMost = std::max(stats.wholeMost, ms);
             }
         }
     }
@@ -986,6 +1558,7 @@ namespace Render
         std::call_once(once, [] {
             std::thread(Compile).detach();
             std::thread(Chooser).detach();
+            std::thread(Caster).detach();
         });
     }
 
@@ -1169,6 +1742,29 @@ namespace Render
             ComPtr<ID3D11Texture2D>      texture;
             if (FAILED(d->CreateTexture2D(&t, &s, &texture)) || FAILED(d->CreateShaderResourceView(texture.Get(), nullptr, &w->rim))) return nullptr;
         }
+        {
+            const auto wide = static_cast<UINT>(from.wide * World::kHues), high = static_cast<UINT>(from.high * World::kHues);
+            const D3D11_TEXTURE2D_DESC   t{ wide, high, 1, 1, DXGI_FORMAT_BC1_UNORM, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            const D3D11_SUBRESOURCE_DATA s{ from.hues.data(), wide * 2, 0 };
+            ComPtr<ID3D11Texture2D>      texture;
+            w->bytes[1] += from.hues.size();
+            if (FAILED(d->CreateTexture2D(&t, &s, &texture)) || FAILED(d->CreateShaderResourceView(texture.Get(), nullptr, &w->hues))) return nullptr;
+        }
+        {
+            // a cell's mood: its piece's
+            std::vector<std::uint8_t> moods(static_cast<std::size_t>(from.wide * from.high) * 4);
+            for (std::size_t i = 0; i < moods.size() / 4; ++i) {
+                const int  x = static_cast<int>(i) % from.wide + from.x, y = static_cast<int>(i) / from.wide + from.y;
+                const auto p = std::ranges::find_if(pieces, [&](const auto& q) { return x >= q.x0 + q.dx && x <= q.x1 + q.dx && y >= q.y0 + q.dy && y <= q.y1 + q.dy; });
+                if (p != pieces.end()) for (std::size_t k = 0; k < 4; ++k) moods[i * 4 + k] = static_cast<std::uint8_t>(p->mood[k] * 255.0f + 0.5f);
+            }
+            if (pieces.size() == 1 || a_only >= 0) std::copy_n(pieces[static_cast<std::size_t>(std::max(a_only, 0))].mood, 4, w->air);
+            const D3D11_TEXTURE2D_DESC   t{ static_cast<UINT>(from.wide), static_cast<UINT>(from.high), 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            const D3D11_SUBRESOURCE_DATA s{ moods.data(), t.Width * 4, 0 };
+            ComPtr<ID3D11Texture2D>      texture;
+            if (FAILED(d->CreateTexture2D(&t, &s, &texture)) || FAILED(d->CreateShaderResourceView(texture.Get(), nullptr, &w->mood))) return nullptr;
+            w->moods = std::move(moods);
+        }
         w->roadCorners = buffer(from.roads.data(), from.roads.size() * 4, D3D11_BIND_VERTEX_BUFFER, w->roads) ? static_cast<UINT>(from.roads.size() / 3) : 0;
         w->x = from.x, w->y = from.y, w->wide = from.wide, w->high = from.high, w->low = from.low, w->unit = from.unit;
         w->present = std::move(from.present), w->which = std::move(from.which), w->starts = std::move(from.starts), w->places = std::move(from.places), w->bounds = std::move(from.bounds);
@@ -1188,6 +1784,22 @@ namespace Render
             std::error_code ec;
             if (const auto n = std::filesystem::file_size(a_part.folder / name, ec); !ec) w->bytes[2] += static_cast<std::size_t>(n);
         }
+        const int across = (w->wide + 7) / 8, down = (w->high + 7) / 8;
+        w->blocks.assign(static_cast<std::size_t>(across) * static_cast<std::size_t>(down), {});
+        for (int by = 0; by < down; ++by) for (int bx = 0; bx < across; ++bx) {
+            auto& b = w->blocks[static_cast<std::size_t>(by * across + bx)];
+            float low = FLT_MAX, high = -FLT_MAX;
+            const auto each = [&](auto a_do) {
+                for (int y = by * 8; y < std::min(by * 8 + 8, w->high); ++y) for (int x = bx * 8; x < std::min(bx * 8 + 8, w->wide); ++x)
+                    if (const auto i = static_cast<std::size_t>(y * w->wide + x); w->starts[i] != w->starts[i + 1]) a_do((static_cast<float>(x + w->x) + 0.5f) * kCell, (static_cast<float>(y + w->y) + 0.5f) * kCell, i);
+            };
+            each([&](float, float, std::size_t i) { low = std::min(low, w->middle[i]), high = std::max(high, w->middle[i]); });
+            if (low > high) continue;
+            b = { static_cast<float>(bx * 8 + w->x + 4) * kCell, static_cast<float>(by * 8 + w->y + 4) * kCell, (low + high) * 0.5f, 0.0f };
+            each([&](float x, float y, std::size_t i) { b[3] = std::max(b[3], w->reach[i] + std::hypot(x - b[0], y - b[1], w->middle[i] - b[2])); });
+            b[3] = std::max(b[3], 1.0f);
+        }
+        if (!w->middle.empty()) w->lowest = *std::ranges::min_element(w->middle), w->highest = *std::ranges::max_element(w->middle);
         w->far_ = w->reach.empty() ? 0.0f : *std::ranges::max_element(w->reach);
         w->bytes[3] += w->places.size() * (sizeof(w->places[0]) + sizeof(w->bounds[0]) + 4) + w->models.size() * (sizeof(World::Model) + sizeof(Fit)) + (w->coarse.size() + w->middle.size() * 2 + w->starts.size()) * 4;
         return w;
@@ -1209,6 +1821,48 @@ namespace Render
         std::shared_ptr<Scene> old;  // (freed outside the lock)
         std::scoped_lock             guard(worldLock);
         old.swap(beside);
+    }
+
+    // what the weather has to know of a map's lands, a texel a cell
+    static void Cells(ID3D11Device* d, Scene& a_scene)
+    {
+        const int                 x0 = static_cast<int>(std::lround(a_scene.box[0] / kCell)), y0 = static_cast<int>(std::lround(a_scene.box[1] / kCell)), wide = static_cast<int>(std::lround(a_scene.box[2] / kCell)) - x0, high = static_cast<int>(std::lround(a_scene.box[3] / kCell)) - y0;
+        if (wide <= 0 || high <= 0 || wide > 8192 || high > 8192) return;
+        const auto                n = static_cast<std::size_t>(wide) * static_cast<std::size_t>(high);
+        std::vector<float>        height(n, -14000.0f), there(n), sheet(n * 2);
+        std::vector<std::uint8_t> moods(n * 4, 128);
+        float                     air[4]{ 0.5f, 0.5f, 0.5f, 0.0f };
+        if (a_scene.lands.size() == 1 && a_scene.lands.front()->air[3] > 0.0f) std::copy_n(a_scene.lands.front()->air, 4, air);
+        for (std::size_t i = 0; i < moods.size(); ++i) moods[i] = static_cast<std::uint8_t>(air[i % 4] * 255.0f + 0.5f);
+        for (const auto& w : a_scene.lands) for (int y = 0; y < w->high; ++y) for (int x = 0; x < w->wide; ++x) {
+            const auto from = static_cast<std::size_t>(y * w->wide + x);
+            const int  cx = x + w->x - x0, cy = y + w->y - y0;
+            if (!w->present[from] || cx < 0 || cy < 0 || cx >= wide || cy >= high) continue;
+            const auto to = static_cast<std::size_t>(cy) * static_cast<std::size_t>(wide) + static_cast<std::size_t>(cx);
+            height[to] = std::max(w->middle[from], -14000.0f), there[to] = 1.0f;
+            if (w->moods.size() > from * 4 + 3 && w->moods[from * 4 + 3]) std::copy_n(&w->moods[from * 4], 4, &moods[to * 4]);
+        }
+        // the lowest within two cells, then softened: no step from one cell to the next
+        const auto around = [&](const std::vector<float>& a_of, int a_far, auto a_do) {
+            for (int y = 0; y < high; ++y) for (int x = 0; x < wide; ++x)
+                for (int b = std::max(y - a_far, 0); b <= std::min(y + a_far, high - 1); ++b) for (int a = std::max(x - a_far, 0); a <= std::min(x + a_far, wide - 1); ++a) {
+                    const auto from = static_cast<std::size_t>(b) * static_cast<std::size_t>(wide) + static_cast<std::size_t>(a);
+                    a_do(static_cast<std::size_t>(y) * static_cast<std::size_t>(wide) + static_cast<std::size_t>(x), a_of[from], from);
+                }
+        };
+        std::vector<float> least(n, 1.0e9f), sum(n), of(n), land(n);
+        around(height, 2, [&](std::size_t to, float h, std::size_t from) { if (there[from] > 0.0f) least[to] = std::min(least[to], h); });
+        for (auto& h : least) if (h > 1.0e8f) h = -14000.0f;
+        around(least, 2, [&](std::size_t to, float h, std::size_t from) { sum[to] += h, of[to] += 1.0f, land[to] += there[from]; });
+        for (std::size_t i = 0; i < n; ++i) sheet[i * 2] = sum[i] / of[i], sheet[i * 2 + 1] = std::min(land[i] / of[i] * 1.6f, 1.0f);
+        const auto make = [&](DXGI_FORMAT a_format, const void* a_from, UINT a_row, ComPtr<ID3D11ShaderResourceView>& a_to) {
+            const D3D11_TEXTURE2D_DESC   t{ static_cast<UINT>(wide), static_cast<UINT>(high), 1, 1, a_format, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            const D3D11_SUBRESOURCE_DATA s{ a_from, a_row, 0 };
+            ComPtr<ID3D11Texture2D>      texture;
+            if (FAILED(d->CreateTexture2D(&t, &s, &texture)) || FAILED(d->CreateShaderResourceView(texture.Get(), nullptr, &a_to))) a_to.Reset();
+        };
+        make(DXGI_FORMAT_R32G32_FLOAT, sheet.data(), static_cast<UINT>(wide) * 8, a_scene.low);
+        make(DXGI_FORMAT_R8G8B8A8_UNORM, moods.data(), static_cast<UINT>(wide) * 4, a_scene.moods);
     }
 
     bool Load(ID3D11Device* d, const std::vector<Part>& a_parts, std::uint32_t a_id, bool a_beside)
@@ -1241,6 +1895,7 @@ namespace Render
         for (const auto& w : scene->lands) for (std::size_t i = 0; i < w->fits.size(); ++i) if (const auto& of = *w->fits[i].of; !of.verts || !of.corners[w->fits[i].wide]) std::ranges::fill(w->models[i].count, 0u);
         if (scene->lands.empty()) return false;
         for (int i = 0; i < 4; ++i) scene->box[i] = static_cast<float>(box[i]) * kCell;
+        Cells(d, *scene);
         std::scoped_lock guard(worldLock);
         (a_beside ? beside : world) = std::move(scene);
         return true;
@@ -1269,13 +1924,13 @@ namespace Render
     float Stand(float a_x, float a_y, float a_z)
     {
         const auto w = Current();
-        const auto on = w ? w->Of(a_x, a_y) : nullptr;
-        if (!on) return a_z;
-        const float ground = on->Ground(a_x, a_y);
+        const auto under = w ? w->Of(a_x, a_y) : nullptr;
+        if (!under) return a_z;
+        const float ground = under->Ground(a_x, a_y);
         if (a_z < ground - 100.0f) return ground;
         if (a_z < ground + 150.0f) return a_z;
         const auto [it, first] = w->stands.try_emplace({ a_x, a_y, a_z }, a_z);
-        if (first) if (const float top = Top(*on, a_x, a_y, a_z - 150.0f); a_z > top + 150.0f) it->second = top;  // (under a roof, on a cliff: as it is)
+        if (first) if (const float top = Top(*under, a_x, a_y, a_z - 150.0f); a_z > top + 150.0f) it->second = top;  // (under a roof, on a cliff: as it is)
         const float to = it->second;
         if (w->stands.size() > 20000) w->stands.clear();  // (one who walks about)
         return to;
@@ -1303,7 +1958,7 @@ namespace Render
         v.x += static_cast<float>(a.right[0] * dx + sy * dy), v.y += static_cast<float>(a.right[1] * dx + cy * dy);
     }
 
-    void* Frame(ID3D11Device* d, ID3D11DeviceContext* c, const View& a_now, const View& a_goal, float a_vx, float a_vy, const Look& a_look)
+    void* Frame(ID3D11Device* d, ID3D11DeviceContext* c, const View& a_now, const View& a_goal, float a_vx, float a_vy, const Look& a_look, const Weather& a_weather)
     {
         const auto start = Clock::now();
         const auto w = Current();
@@ -1312,27 +1967,49 @@ namespace Render
         const UINT wanted = a_now.width * a_now.height > 5.0e6f ? 2 : 4;
         UINT       quality = 0;
         const UINT samples = a_look.smooth && SUCCEEDED(d->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, wanted, &quality)) && quality ? wanted : 1;
-        if (!Targets(d, static_cast<int>(a_now.width), static_cast<int>(a_now.height), samples) || !SunMap(d)) {
+        if (!Targets(d, static_cast<int>(a_now.width), static_cast<int>(a_now.height), samples) || !SunRoom(d, spare) || !SunRoom(d, stripMap) || !SunRoom(d, suns[0])) {
             logger::error("render: no room for a picture of {} x {}", a_now.width, a_now.height);
             r.ready = false;
             return nullptr;
         }
-        // the list: of this world and look, all over the screen, for about this size; else the next one is waited for
+        stats.waitMs = 0.0f;
+        for (auto& s : suns) if (!s.srv && !s.none) s.none = !SunRoom(d, s);  // (short of memory: fewer of them)
         Take(false);
-        const auto  same = [&] { return job.list.order.world == w && job.list.order.look == a_look; };
-        const auto  does = [&] { return same() && Spare(a_now) >= 0.0f && std::abs(job.list.order.view.Scale() / a_now.Scale() - 1.0f) < 0.12f; };
-        const auto  ask = [&] { Ask(w, a_now, a_goal, a_vx, a_vy, a_look); };
-        for (int i = 0; i < 3 && !does(); ++i) {
-            if (!job.waiting) ask();
-            Take(true);
+        const bool shades = a_look.shadows > 0.0f;
+        const auto ask = [&] { Ask(w, a_now, a_goal, a_vx, a_vy, a_look); };
+        // a list of what is on it: of this world, all over the screen; best for about this size, but a while another does
+        const auto listed = [&](float a_low, float a_high) {
+            const auto& o = job.list.order;
+            const float size = o.world == w ? o.view.Scale() / a_now.Scale() : 0.0f;
+            return size > a_low && size < a_high && o.look.trees == a_look.trees && o.look.plants == a_look.plants && o.look.water == a_look.water && Spare(a_now) >= 0.0f;
+        };
+        // the light goes on once there is a map of its shadows; until then it stays as it was
+        const auto lit = [&] {
+            auto look = a_look;
+            if (const auto& p = Shown(); shades && p.world == w->id && !(job.list.order.world == w && Best(*w, a_now, a_look))) std::copy_n(p.look.sun, 3, look.sun), look.night = p.look.night;
+            return look;
+        };
+        auto look = lit();
+
+        // the picture there is of this view, moved: does it do?
+        int        x = 0, y = 0;
+        const auto& p = Shown();
+        bool       follow = p.world == w->id && p.look == look && Gone(p.view, a_now, x, y) && std::abs(x) <= static_cast<int>(a_now.width * 0.6f) && std::abs(y) <= static_cast<int>(a_now.height * 0.6f);
+        if (follow && !x && !y) {
+            // at rest: is there a finer map of the light by now, or a list for just this size? Then once more
+            const auto* best = shades && job.list.order.world == w ? Best(*w, a_now, look) : nullptr;
+            const bool  finer = best && best->held.half < p.sun.half * 0.9f, off = std::abs(p.scale / a_now.Scale() - 1.0f) > 0.12f;
+            if (off && !waiting && !listed(0.89f, 1.12f)) ask();
+            if ((finer || off) && listed(0.89f, 1.12f)) follow = false;
         }
-        if (!same()) return nullptr;
-        if (!job.waiting && (!SameWay(job.list.order.view, a_now) || !SameSize(job.list.order.view, a_now) || Spare(a_now) < a_now.height * 0.03f)) ask();
-        const auto& p = picture;
-        if (!job.fresh && p.world == w->id && p.look == a_look && SameWay(p.view, a_now) && p.view.range == a_now.range && p.view.x == a_now.x && p.view.y == a_now.y && p.view.z == a_now.z) return p.srv.Get();
-        if (job.fresh && (!Room(d, thingsIn, job.list.things.data.size()) || !Room(d, shadowsIn, job.list.shadows.data.size()))) return nullptr;
-        job.order.world = w, job.order.view = a_now, job.order.look = a_look;
-        Project(job.order);
+        if (!follow) {
+            if (!waiting && !listed(0.89f, 1.12f)) ask();
+            for (int i = 0; i < 3 && !listed(0.4f, 2.5f); ++i) {
+                if (!waiting) ask();
+                Take(true);
+            }
+        }
+
         Query* q = nullptr;
         for (auto& each : queries) if (!each.pending) q = &each;
         if (q && !q->to) {
@@ -1340,30 +2017,86 @@ namespace Render
             if (FAILED(d->CreateQuery(&clock, &q->clock)) || FAILED(d->CreateQuery(&stamp, &q->from)) || FAILED(d->CreateQuery(&stamp, &q->to))) *q = {}, q = nullptr;
         }
         if (q) c->Begin(q->clock.Get()), c->End(q->from.Get());
-        Draw(d, c);
-        if (q) c->End(q->to.Get()), c->End(q->clock.Get()), q->pending = true;
-        job.order.world.reset();
+        const auto was = std::pair(stats.triangles, stats.calls);
+        stats.triangles = stats.calls = 0;
+        bool drawn = false, whole = false;
+        const auto before = p.view;
+        const int  why = p.world != w->id ? 0 : !SameWay(before, a_now) ? 1 : !Close(before, a_now) ? 2 : !(p.look == look) ? 3 : x || y || !Gone(before, a_now, x, y) ? 4 : 5;
+
+        const bool known = job.list.order.world == w;
+        if (follow) {
+            if (x || y) drawn = true, follow = Move(d, c, w, a_now, x, y);
+            if (shades && known) Lights(d, c, w, a_now, a_goal, a_look, x || y ? 700000 : 1500000, false, x || y);
+        }
+        if (!follow && known) {
+            if (shades) Lights(d, c, w, a_now, a_goal, a_look, 700000, false, true), look = lit();
+            auto* map = shades ? Best(*w, a_now, look) : &spare;
+            if (!map) Lights(d, c, w, a_now, a_goal, a_look, 0, true), look = a_look, map = Best(*w, a_now, look);
+            if (map) {
+                job.order.world = w, job.order.view = a_now, job.order.look = look, job.order.fine = job.list.order.fine;
+                Project(job.order);
+                drawn = whole = Draw(d, c, *map);
+                job.order.world.reset();
+            }
+            if (!waiting && (!SameWay(job.list.order.view, a_now) || !SameSize(job.list.order.view, a_now) || Spare(a_now) < a_now.height * 0.03f)) ask();
+        }
+        if (drawn) ++stats.pictures, ++(whole ? stats.wholes : stats.strips);
+        else stats.triangles = was.first, stats.calls = was.second;
+        const auto& now = Shown();
+        stats.fine = now.world == w->id;
+        const bool  there = now.world == w->id && now.look == look;
+        void* const to = !there ? nullptr : a_weather.on && a_weather.much > 0.0f ? Skies(d, c, *w, a_weather) : now.srv.Get();
+        if (q) {
+            c->End(q->to.Get()), c->End(q->clock.Get());
+            q->pending = true, q->kind = !drawn ? 0 : whole ? 2 : 1;
+        }
         stats.cpuMs = static_cast<float>(MsSince(start));
-        return p.srv.Get();
+        if (whole) ++stats.why[why];
+        if (drawn && spent[whole ? 2 : 3].size() < 200000) spent[whole ? 2 : 3].push_back(stats.cpuMs);
+        return to;
     }
 
     void Rest(bool a_all)
     {
         if (!a_all) return;
-        if (job.waiting) {
+        if (waiting) {
             std::unique_lock guard(chooseLock);
             if (!chooseDone.wait_for(guard, std::chrono::milliseconds(200), [] { return chosen.has_value(); })) return;
             chosen.reset();
+            waiting = false;
         }
-        job = {};
-        target = {}, picture = {};
-        thingsIn = shadowsIn = {};
-        r.sunDsv.Reset(), r.sunSrv.Reset();
-        std::scoped_lock guard(chooseLock);
-        lastSun = {};
+        if (castWaiting) {
+            std::unique_lock guard(castLock);
+            if (!castDone.wait_for(guard, std::chrono::milliseconds(200), [] { return castChosen.has_value(); })) return;
+            castChosen.reset();
+            castWaiting = false;
+        }
+        job = {}, strip = {}, cast = {}, casting = false, on = {}, target = {}, spare = {}, stripMap = {};
+        for (auto& s : suns) s = {};
+        for (auto& s : sheets) s = {};
+        skies.texture.Reset(), skies.rtv.Reset(), skies.srv.Reset();
     }
 
     Stats Told() { return stats; }
+    void  Recount()
+    {
+        stats.wholes = stats.strips = 0, stats.wholeMost = stats.stripMost = 0.0f;
+        std::ranges::fill(stats.why, 0);
+        for (auto& s : spent) s.clear();
+    }
+
+    std::string Spent()
+    {
+        const auto of = [](std::vector<float> a) {
+            if (a.empty()) return std::string("-");
+            std::ranges::sort(a);
+            const auto at = [&](double k) { return a[static_cast<std::size_t>(static_cast<double>(a.size() - 1) * k)]; };
+            return std::format("{:.1f} / {:.1f} / {:.1f}", at(0.5), at(0.95), at(1.0));
+        };
+        const auto& y = stats.why;
+        return std::format("{} pictures drawn whole (first {}, turned {}, zoomed {}, light or settings {}, settling {}, finer at rest {}), {} moved; ms, half of them under / 95% / at worst: whole GPU {}, CPU {}; moved GPU {}, CPU {}",
+            stats.wholes, y[0], y[1], y[2], y[3], y[4], y[5], stats.strips, of(spent[0]), of(spent[2]), of(spent[1]), of(spent[3]));
+    }
 
     Holds Held(ID3D11Device* a_device)
     {
@@ -1378,9 +2111,10 @@ namespace Render
             for (const auto& l : w->lands) told.models += l->bytes[0], told.land += l->bytes[1], told.files += l->bytes[2], told.own += l->bytes[3], told.kinds += l->models.size(), told.shared += l->shared, told.things += l->which.size();
         }
         if (next) for (const auto& l : next->lands) told.ahead += l->bytes[0] + l->bytes[1];
-        if (target.rtv) told.screens = static_cast<std::size_t>(target.width) * static_cast<std::size_t>(target.height) * (8 * std::max(target.samples, 1u) + 8 + 4);  // colour and depth a sample, the roads, the picture itself
-        if (r.sunSrv) told.screens += static_cast<std::size_t>(kSunSize) * kSunSize * 2;
-        told.screens += (thingsIn.room + shadowsIn.room) * sizeof(Instance);
+        if (target.rtv) told.screens += static_cast<std::size_t>(target.width) * static_cast<std::size_t>(target.height) * (12 * std::max(target.samples, 1u) + 8 + 16);  // a sample's surface and depth; the roads; two sheets
+        if (skies.srv) told.screens += static_cast<std::size_t>(target.width) * static_cast<std::size_t>(target.height) * 4;
+        for (const auto* s : { &suns[0], &suns[1], &suns[2], &suns[3], &spare, &stripMap }) if (s->srv) told.screens += static_cast<std::size_t>(kSunSize) * kSunSize * 2;
+        for (const auto* j : { &job, &strip, &cast }) told.screens += (j->things.room + j->shadows.room) * sizeof(Instance);
         static ComPtr<IDXGIAdapter3> adapter;
         if (a_device && !adapter) {
             ComPtr<IDXGIDevice>  device;

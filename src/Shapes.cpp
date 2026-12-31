@@ -84,7 +84,7 @@ void Read(Model& m, const Bytes& b) {
         const bool kept = Has(words, { "wrstairswater01river01", "wrterwind01waterfall01", "wrgreathouseplatform01river01", "wrmainroadplainsriver01", "fxcreekflatlong01", "fxwaterfallbodyslope", "fxwaterfallbodytall" }); water = water || kept; if (!kept && Has(words, { "effects", "smoke", "fxsteam", "fxmist", "fxfog", "lightray", "godray", "lightbeam", "heatdistort" })) continue;
         if (!water && (!lit || (af & 1) || (f1 & 0x8000) || (f1 & 0x0C000000))) continue;
         if (!water && (af & 0x200) && Has(tex, { "landscape\\icefloes" })) continue; // (slush)
-        bool mixed = false; Part p; p.kept = kept || water; p.kind = water ? 2 : 0; p.tint = water ? 0 : Material(tex);
+        bool mixed = false; Part p; p.tex = tex; p.kept = kept || water; p.kind = water ? 2 : 0; p.tint = water ? 0 : Material(tex);
         if (!water && (af & 0x200)) { const auto nt2 = name + "|" + tex; const int look = Has(nt2, { "bark", "trunk" }) ? -1 : Has(nt2, { "root", "leaf", "leaves", "moss", "ivy", "vines", "branch", "canopy", "needle", "fern", "grass", "hanging", "foliage", "shrub", "overgrowth" }) ? 1 : 0; const bool grows = byPlant || (f2 & 0x20000000);
             mixed = look < 0 && grows;
             if (look >= 0) p.leaf = (look ? 1 : 0) | (grows ? 2 : 0) | (Has(nt2 + "|" + m.path, { "moss", "ivy", "vines", "hanging", "root" }) ? 4 : 0); auto lw = tex + "|" + m.path; if (p.leaf) p.tint = (Has(lw, { "snow", "frost" }) ? 1 : Has(lw, { "aspen", "autumn", "fallforest" }) ? 2 : Has(lw, { "dead", "burnt", "dry" }) ? 3 : 0) | p.tint << 4; }

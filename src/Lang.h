@@ -19,6 +19,9 @@ namespace Lang
         TabMarkers, TabView, SecService, SecSize, SecShown, SecOpening, SecControls, SecMods, SecLight, SecDrawn, SecQuality, ResetAll,
         ResetSure, PinRed, PinOrange, PinYellow, PinGreen, PinBlue, PinViolet, SignCross, SignEnemy, SignLoot, SignNote, SignAsk,
         SignStar, SignFlag, SignHome, SignLock, SignCoin, SignLeaf,
+        Colours, ColoursTip, Moods, MoodsTip, Strike, StrikeTip, HintStrike, Struck,
+        Weather, WeatherTip, WeatherMuch, Clouds, Mist, Rain,
+        WaterTint, TintNone, TintBlue, TintSky, TintTurquoise, TintGreen, TintSteel, TintInk, TintOwn, WaterTintTip,
         kTotal
     };
     // the setting's values, 0: as the game

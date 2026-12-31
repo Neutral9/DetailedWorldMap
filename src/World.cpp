@@ -97,12 +97,12 @@ namespace World
                 float         step, low, unit;
             } h{};
             std::ifstream file(a_path, std::ios::binary);
-            if (!file.read(reinterpret_cast<char*>(&h), sizeof(h)) || h.magic != 'WWMD' || h.version != 3 || h.wide <= 0 || h.high <= 0 || h.wide > 500 || h.high > 500 || h.step != kStep || !std::isfinite(h.low) || !std::isfinite(h.unit)) {
+            if (!file.read(reinterpret_cast<char*>(&h), sizeof(h)) || h.magic != 'WWMD' || h.version != 4 || h.wide <= 0 || h.high <= 0 || h.wide > 500 || h.high > 500 || h.step != kStep || !std::isfinite(h.low) || !std::isfinite(h.unit)) {
                 return false;
             }
             a_out.x = h.x, a_out.y = h.y, a_out.wide = h.wide, a_out.high = h.high, a_out.low = h.low, a_out.unit = h.unit;
             const auto side = [](int a_cells, int a_points) { return static_cast<std::size_t>(a_cells * a_points + 1); };
-            if (!Block(file, a_out.present, static_cast<std::size_t>(h.wide * h.high)) || !Block(file, a_out.snow, side(h.wide, kSide) * side(h.high, kSide))) {
+            if (!Block(file, a_out.present, static_cast<std::size_t>(h.wide * h.high)) || !Block(file, a_out.snow, side(h.wide, kSide) * side(h.high, kSide)) || !Block(file, a_out.hues, static_cast<std::size_t>(h.wide * h.high * kHues * kHues / 2))) {
                 return false;
             }
             for (int i = 0; i < kLevels; ++i) {
@@ -122,7 +122,7 @@ namespace World
         {
             std::uint32_t h[7]{};  // magic, version, how many models, things, vertices, corners, the roads' corners
             std::ifstream file(a_path, std::ios::binary);
-            if (!file.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 'TTMD' || h[1] != 4 || h[2] > 100000 || h[3] > 10000000 || h[4] > 50000000 || h[5] > 200000000 || h[6] > 10000000 ||
+            if (!file.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 'TTMD' || h[1] != 5 || h[2] > 100000 || h[3] > 10000000 || h[4] > 50000000 || h[5] > 200000000 || h[6] > 10000000 ||
                 !Things(file, a_out.models, h[2]) || !Things(file, a_out.verts, static_cast<std::size_t>(h[4]) * 3) || !Things(file, a_out.indices, h[5]) || !Things(file, a_out.which, h[3]) ||
                 !Things(file, a_out.places, h[3]) || !Things(file, a_out.bounds, h[3]) || !Things(file, a_out.roads, static_cast<std::size_t>(h[6]) * 3)) {
                 return false;

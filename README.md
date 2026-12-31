@@ -4,9 +4,12 @@ An SKSE plugin for Skyrim Special Edition / Anniversary Edition: the world map a
 
 - The whole of Skyrim and Solstheim with everything that stands there: mountains, towns house by house, bridges, trees, bushes, rivers and sea, as your plugins, meshes and landscape mods have it. No ready-made pictures or LOD: what you play is what is on the map.
 - Turn, tilt and zoom freely, from the whole province down to a single street. Mouse, keyboard and gamepad.
-- Lit by the game's sun with real shadows, by moonlight at night (can be switched off).
+- Lit by the game's sun as it stands when the map is opened, with real shadows, by moonlight at night (can be switched off).
+- The textures' own colours, a mood of their own for some worlds (the Soul Cairn violet and black), a choice of the water's colour.
+- The weather over the map: clouds, mist, rain and snow, as the game has it round you. Each part can be switched off.
+- Cleared places are crossed out; any place can be crossed out by hand, or the line taken off it (X, the middle mouse button, the left stick pressed).
 - Worlds: as in the game (only the one you are in), all on one map side by side, or one at a time, chosen from a list (Q).
-- The lands of 24 mods are known to the map (`Lands/*.ini`), others can be added by a small text file. Each mod can be taken off the common map in the settings.
+- The lands of 25 mods are known to the map (`Lands/*.ini`), others can be added by a small text file. Each mod can be taken off the common map in the settings.
 - Search (F): any place by a part of its name, in all the worlds.
 - A strip of markers at the foot of the map: a click shows or hides a kind, a right click leaves only it.
 - Icons of the game's own map and of mods that replace them; the marker types of CoMAP (Map Marker Framework) are read by themselves and get their own names and buttons.
@@ -31,7 +34,7 @@ What is built is kept in `SKSE/Plugins/DetailedWorldMap/World` (in Mod Organizer
 ## How it works
 
 - **Building.** `Builder` reads the plugins (every record as the last plugin has it), the landscape and the models from the archives and loose files, on a few threads. Each model is simplified into six levels, trees and bushes become simple shapes taken from their own leaves; the roads come from the navmesh. `World` packs and reads the result.
-- **Rendering.** A renderer of its own (D3D11) draws a tilted orthographic picture: every model once on the GPU, whatever number of it stands there, each as fine as its size on the screen asks for. A picture is drawn only when something has moved; panning reuses the last one.
+- **Rendering.** A renderer of its own (D3D11) draws a tilted orthographic picture: every model once on the GPU, whatever number of it stands there, each as fine as its size on the screen asks for. A picture is drawn only when something has moved; panning reuses the last one. First what is where, then each point of the screen gets its colour once; the shadows are kept while the map is open.
 - **Video memory.** Points are packed into 8 bytes, corners into 2, models that several lands have in common are kept once: about 300 MB with the picture itself for Skyrim and Solstheim, some 800 MB with 49 lands at once. It can be given back whenever the map is closed (`KeepLoaded = 0`).
 - **Display.** The map is a menu in the place of the game's own; the world behind it stands still and is not drawn meanwhile.
 
@@ -45,7 +48,7 @@ For reports: turn on the detailed log (menu → General → Service, or `DebugLo
 
 `SKSE/Plugins/DetailedWorldMap/Lands` has a file for each mod with a world of its own; `_ReadMe.txt` there explains how to write one. Lands of mods that are not installed are left out.
 
-Beyond Reach, Beyond Skyrim - Bruma, DAc0da, DarkenD, Falskaar, GLENMORIL, King of the Murkmire, Lordbound, Midnight Sun, Midwood Isle, Northpoint, Olenveld, Rigmor of Cyrodiil, Saints and Seducers Extended Cut, Siege at Icemoth, Sleepwalking Into A Nightmare, Summerset Isle, The Frozen Heart, The Gray Cowl of Nocturnal, Unslaad, VIGILANT, Vominheim, Warden of the Coast, Wyrmstooth; and the game's own Apocrypha.
+Beyond Reach, Beyond Skyrim - Bruma, DAc0da, DarkenD, Falskaar, GLENMORIL, King of the Murkmire, Lordbound, Midnight Sun, Midwood Isle, Morrowind, Northpoint, Olenveld, Rigmor of Cyrodiil, Saints and Seducers Extended Cut, Siege at Icemoth, Sleepwalking Into A Nightmare, Summerset Isle, The Frozen Heart, The Gray Cowl of Nocturnal, Unslaad, VIGILANT, Vominheim, Warden of the Coast, Wyrmstooth; and the game's own Apocrypha.
 
 ## Known limits
 
@@ -67,7 +70,7 @@ Build from PowerShell or a VS developer prompt (from Git Bash xmake may pick Min
 
 Layout:
 
-- `src/` – the plugin: `Builder`, `Shapes`, `Foliage`, `GameFiles` (the world made from the game's files), `Making` (when it is made, which worlds there are), `Lands` (those of mods), `World` (its files), `Render`, `Shader` (the picture), `WorldMap` (the menu, markers, input), `Markers`, `Kinds`, `Comap` (icons and their kinds), `Notes` (your own marks), `Menu`, `Settings`, `Lang`, and what draws it all on the screen: `Overlay`, `Fonts`
+- `src/` – the plugin: `Builder`, `Shapes`, `Foliage`, `GameFiles` (the world made from the game's files), `Making` (when it is made, which worlds there are), `Lands` (those of mods), `World` (its files), `Tones` (the textures' colours), `Render`, `Shader`, `Sky` (the picture, the weather), `WorldMap` (the menu, markers, input), `Markers`, `Kinds`, `Comap` (icons and their kinds), `Notes` (your own marks), `Menu`, `Settings`, `Lang`, and what draws it all on the screen: `Overlay`, `Fonts`
 - `dist/` – files shipped with the plugin: the default ini, translations, lands of mods
 - `extern/SKSEMenuFramework.h` – the SKSE Menu Framework API header
 - `lib/commonlibsse-ng` – CommonLibSSE-NG (submodule)

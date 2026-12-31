@@ -78,9 +78,21 @@ namespace Lands
                     else if (key == "NameRu") land.ru = value;
                     else if (key == "Cells") cells = Numbers(value);
                     else if (key == "At") at = Numbers(value);
+                    else if (key == "With") land.with = value;
+                    else if (key == "Mood") {  // a colour, how much of it
+                        std::istringstream in(value);
+                        std::string        colour;
+                        float              much = 0.7f;
+                        in >> colour >> much;
+                        std::erase(colour, ','), std::erase(colour, '#');
+                        const auto rgb = std::stoul(colour, nullptr, 16);
+                        for (int i = 0; i < 3; ++i) p.mood[i] = static_cast<float>(rgb >> (16 - 8 * i) & 255) / 255.0f;
+                        p.mood[3] = std::isfinite(much) ? std::clamp(much, 0.0f, 1.0f) : 0.7f;
+                    }
                     else if (key == "Small") land.minor = value != "0";
                     else if (key == "Sea") p.sea = value != "0";
                     else if (key == "Floor") p.floor = value != "0";
+                    else if (key == "Rough") p.rough = value != "0";
                     else if (key == "Up") p.dz = std::stof(value);
                     else if (key == "Round") p.round = std::clamp(std::stof(value), 0.0f, 40.0f);
                     else if (key == "Fade") p.fade = std::clamp(std::stof(value), 0.2f, 20.0f);

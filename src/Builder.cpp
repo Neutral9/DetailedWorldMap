@@ -1,6 +1,7 @@
 #include "Builder.h"
 
 #include "Shapes.h"
+#include "Tones.h"
 
 #include <Windows.h>
 #include <compressapi.h>
@@ -72,7 +73,7 @@ namespace Builder
 
         struct Cell { u32 flags = 0, hide = 0; float water = NAN; };
 
-        struct Land { bool there = false; float base = 0; signed char d[1089]{}; };
+        struct Land { bool there = false; u32 file = 0; float base = 0; signed char d[1089]{}; };
 
         struct World
         {
@@ -472,6 +473,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
         {
             int                kind = 0, tint = 0, leaf = 0;
             std::vector<Part*> parts;
+            Tones::Tone        tone;  // of its first shape, then of all
             std::shared_ptr<Mesh> whole = std::make_shared<Mesh>(), cut = std::make_shared<Mesh>();  // cut: a trunk without what its crowns hide
             float              c[3]{}, radius = 0, cutC[3]{}, cutRadius = 0;
             int                id[2]{ -1, -1 };  // -2: nothing of it
@@ -524,7 +526,25 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
             return L;
         }
 
-        void Work(Job& a_job, const Meshes& a_meshes)
+        // how much there is to see of a shape
+        double Surface(const Part& a_p)
+        {
+            double sum = 0;
+            for (std::size_t t = 0; t + 2 < a_p.i.size(); t += 3) {
+                const float *a = &a_p.v[a_p.i[t] * 3], *b = &a_p.v[a_p.i[t + 1] * 3], *c = &a_p.v[a_p.i[t + 2] * 3];
+                const double u[3]{ b[0] - a[0], b[1] - a[1], b[2] - a[2] }, w[3]{ c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                sum += std::sqrt(std::pow(u[1] * w[2] - u[2] * w[1], 2) + std::pow(u[2] * w[0] - u[0] * w[2], 2) + std::pow(u[0] * w[1] - u[1] * w[0], 2));
+            }
+            return sum;
+        }
+
+        // alike enough to be one
+        bool Alike(const Tones::Tone& a, const Tones::Tone& b) { return a.there == b.there && std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b) < 0.24f; }
+
+        // how a thing is coloured: a small number (its material, the look of its leaves), the colour of its texture over it
+        float TintOf(int a_small, const Tones::Tone& a_tone) { return -static_cast<float>(a_small + 16 * Tones::Pack(a_tone)); }
+
+        void Work(Job& a_job, const Meshes& a_meshes, Tones::Book& a_tones)
         {
             auto& m = a_job.model;
             Bytes nif;
@@ -533,11 +553,12 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
             Shapes::Read(m, nif);
             std::vector<std::unique_ptr<Group>> groups;  // its shapes of one kind and material together
             for (auto& p : m.parts) {
-                Group* g = nullptr;
-                if (!p.leaf && !p.kept) for (auto& q : groups) if (!q->leaf && q->kind == p.kind && q->tint == p.tint && !q->parts[0]->kept && (q->parts[0]->radius >= 20) == (p.radius >= 20)) g = q.get();
+                Group*     g = nullptr;
+                const auto tone = p.kind ? Tones::Tone{} : a_tones.Of(p.tex);
+                if (!p.leaf && !p.kept) for (auto& q : groups) if (!q->leaf && q->kind == p.kind && q->tint == p.tint && !q->parts[0]->kept && (q->parts[0]->radius >= 20) == (p.radius >= 20) && Alike(q->tone, tone)) g = q.get();
                 if (!g) {
                     g = groups.emplace_back(std::make_unique<Group>()).get();
-                    g->kind = p.kind, g->tint = p.tint, g->leaf = p.leaf;
+                    g->kind = p.kind, g->tint = p.tint, g->leaf = p.leaf, g->tone = tone;
                 }
                 g->parts.push_back(&p);
             }
@@ -551,6 +572,11 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 }
                 *g->whole = Weld(v, ix);
                 Measure(*g->whole, g->c, g->radius);
+                if (g->parts.size() > 1 && g->tone.there) {  // their mean, by how much there is of each
+                    double of[4]{};
+                    for (auto* p : g->parts) if (const auto t = a_tones.Of(p->tex); t.there) { const double w = Surface(*p) + 1e-6; of[0] += t.r * w, of[1] += t.g * w, of[2] += t.b * w, of[3] += w; }
+                    g->tone = { static_cast<float>(of[0] / of[3]), static_cast<float>(of[1] / of[3]), static_cast<float>(of[2] / of[3]), true };
+                }
             }
             for (const auto& [ref, type, part] : a_job.refs) {
                 X q = PlaceOf(*ref);
@@ -623,15 +649,17 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                         for (int j = 0; j < 3; ++j) o.ball[i] += o.row[i * 4 + j] * c[j];
                     }
                     o.ball[3] = r;
-                    o.tint = -static_cast<float>(tint);
+                    o.tint = TintOf(tint, g.tone);
                     a_job.placed.push_back(o);
                 }
             }
             m.parts.clear();
         }
 
-        // how much of a cell's land is snow, at its 33 x 33 points; and its heights
-        void ReadLand(const Plugins& a_all, const std::vector<Where>& a_from, const std::set<u64>& a_white, Land& a_land, std::array<u8, 1089>& a_snow)
+        constexpr int kHues = 16;  // the land's colours: so many a cell
+
+        // how much of a cell's land is snow, at its 33 x 33 points; its heights; its colours, every 256 units
+        void ReadLand(const Plugins& a_all, const std::vector<Where>& a_from, const std::set<u64>& a_white, const std::unordered_map<u64, Tones::Tone>& a_tones, Land& a_land, std::array<u8, 1089>& a_snow, std::vector<float>& a_hues)
         {
             struct Layer { int order; u64 id; std::vector<u8> how; };
             for (auto it = a_from.rbegin(); it != a_from.rend() && !a_land.there; ++it) {
@@ -641,12 +669,16 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 std::size_t n;
                 if (!a_all.Data(f, it->at, hold, p, n)) continue;
                 std::vector<Layer> quads[4];
+                std::vector<u8>    painted;  // over all of it, by hand
+                std::vector<float> hues(1089 * 3, 0.0f);
                 Layer*             last = nullptr;
                 Fields(p, n, [&](const u8* t, const u8* v, std::size_t l) {
                     if (Is(t, "VHGT") && l >= 4 + 1089) {
-                        a_land.there = true;
+                        a_land.there = true, a_land.file = it->file;
                         a_land.base = At<float>(v);
                         std::memcpy(a_land.d, v + 4, 1089);
+                    } else if (Is(t, "VCLR") && l >= 1089 * 3) {
+                        painted.assign(v, v + 1089 * 3);
                     } else if ((Is(t, "BTXT") || Is(t, "ATXT")) && l >= 8) {
                         const auto id = At<u32>(v);
                         last = &quads[v[4] & 3].emplace_back(Layer{ Is(t, "BTXT") ? -1 : At<std::int16_t>(v + 6), id ? f.Id(id) : 0, {} });
@@ -656,9 +688,20 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 });
                 a_snow.fill(0);
                 for (int k = 0; k < 4 && a_land.there; ++k) {
-                    float w[289]{};
+                    float w[289]{}, hue[289][3];
                     std::ranges::stable_sort(quads[k], {}, &Layer::order);
+                    const auto toneOf = [&](u64 a_id) { const auto it_ = a_tones.find(a_id); return it_ != a_tones.end() && it_->second.there ? it_->second : a_tones.at(0); };
+                    for (auto& q : hue) { const auto c = toneOf(0); q[0] = c.r, q[1] = c.g, q[2] = c.b; }
                     for (const auto& layer : quads[k]) {
+                        const auto tone = toneOf(layer.id);
+                        if (layer.order < 0) for (auto& q : hue) q[0] = tone.r, q[1] = tone.g, q[2] = tone.b;
+                        else for (std::size_t i = 0; i + 8 <= layer.how.size(); i += 8) {
+                            const auto at = At<u16>(&layer.how[i]);
+                            if (at >= 289) continue;
+                            const float a = std::clamp(At<float>(&layer.how[i + 4]), 0.0f, 1.0f);
+                            auto&       q = hue[at];
+                            q[0] += (tone.r - q[0]) * a, q[1] += (tone.g - q[1]) * a, q[2] += (tone.b - q[2]) * a;
+                        }
                         const float on = a_white.contains(layer.id) ? 1.0f : 0.0f;
                         if (layer.order < 0) std::ranges::fill(w, on);
                         else for (std::size_t i = 0; i + 8 <= layer.how.size(); i += 8) {
@@ -670,9 +713,49 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                     for (int y = 0; y < 17; ++y) for (int x = 0; x < 17; ++x) {
                         auto& to = a_snow[static_cast<std::size_t>((16 * (k >> 1) + y) * 33 + 16 * (k & 1) + x)];
                         to = std::max(to, static_cast<u8>(w[y * 17 + x] * 255 + 0.5f));
+                        const auto n_ = static_cast<std::size_t>((16 * (k >> 1) + y) * 33 + 16 * (k & 1) + x) * 3;
+                        for (std::size_t j = 0; j < 3; ++j) hues[n_ + j] = hue[y * 17 + x][j] * (painted.empty() ? 1.0f : static_cast<float>(painted[n_ + j]) / 255.0f);
                     }
                 }
+                if (!a_land.there) continue;
+                a_hues.resize(kHues * kHues * 3);  // the points round each, the nearer the more
+                for (int y = 0; y < kHues; ++y) for (int x = 0; x < kHues; ++x) for (int j = 0; j < 3; ++j) {
+                    float sum = 0, all = 0;
+                    for (int b = -1; b <= 1; ++b) for (int a = -1; a <= 1; ++a) {
+                        const int px = x * 2 + 1 + a, py = y * 2 + 1 + b;
+                        const float m = (a ? 1.0f : 2.0f) * (b ? 1.0f : 2.0f);
+                        sum += hues[static_cast<std::size_t>((py * 33 + px) * 3 + j)] * m, all += m;
+                    }
+                    a_hues[static_cast<std::size_t>((y * kHues + x) * 3 + j)] = sum / all;
+                }
             }
+        }
+
+        // 4 x 4 colours (0 .. 1) in eight bytes, as the graphics card has them (BC1): two of them and what lies between
+        void Squeeze(const float (&a_from)[16][3], u8* a_to)
+        {
+            float low[3]{ 1, 1, 1 }, high[3]{};
+            for (const auto& c : a_from) for (int k = 0; k < 3; ++k) low[k] = std::min(low[k], c[k]), high[k] = std::max(high[k], c[k]);
+            // which way the others go with green
+            float mean[3], with[3]{};
+            for (int k = 0; k < 3; ++k) mean[k] = (low[k] + high[k]) / 2;
+            for (const auto& c : a_from) for (int k = 0; k < 3; k += 2) with[k] += (c[k] - mean[k]) * (c[1] - mean[1]);
+            for (int k = 0; k < 3; k += 2) if (with[k] < 0) std::swap(low[k], high[k]);
+            const auto pack = [](const float* c) { return static_cast<u32>(std::clamp(c[0], 0.0f, 1.0f) * 31 + 0.5f) << 11 | static_cast<u32>(std::clamp(c[1], 0.0f, 1.0f) * 63 + 0.5f) << 5 | static_cast<u32>(std::clamp(c[2], 0.0f, 1.0f) * 31 + 0.5f); };
+            u32        a = pack(high), b = pack(low), bits = 0;
+            if (a < b) std::swap(a, b);
+            const auto open = [](u32 v, float* to) { to[0] = static_cast<float>(v >> 11) / 31, to[1] = static_cast<float>(v >> 5 & 63) / 63, to[2] = static_cast<float>(v & 31) / 31; };
+            float      c[4][3];
+            open(a, c[0]), open(b, c[1]);
+            for (int k = 0; k < 3; ++k) c[2][k] = (2 * c[0][k] + c[1][k]) / 3, c[3][k] = (c[0][k] + 2 * c[1][k]) / 3;
+            if (a != b) for (u32 i = 0; i < 16; ++i) {
+                u32   best = 0;
+                float least = FLT_MAX;
+                for (u32 n = 0; n < 4; ++n) if (const float d = std::pow(c[n][0] - a_from[i][0], 2.0f) + std::pow(c[n][1] - a_from[i][1], 2.0f) + std::pow(c[n][2] - a_from[i][2], 2.0f); d < least) least = d, best = n;
+                bits |= best << (i * 2);
+            }
+            const u32 to[2]{ a | b << 16, bits };
+            std::memcpy(a_to, to, 8);
         }
 
         // the triangles of a navmesh that are road
@@ -716,10 +799,10 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
     {
         u64        h = 14695981039346656037ull;
         const auto add = [&](u64 a_v) { for (int i = 0; i < 8; ++i) h = (h ^ (a_v >> (i * 8) & 255)) * 1099511628211ull; };
-        add(9);  // the form of what is written: another one, and it is all made anew
+        add(10);  // the form of what is written: another one, and it is all made anew
         for (const auto& t : a_targets) for (const auto& p : t.parts) {
             for (const auto k : p.plugin) add(static_cast<u8>(k));
-            for (const int v : { static_cast<int>(p.form), p.x0, p.y0, p.x1, p.y1, p.dx, p.dy, p.over, p.sea ? 1 : 0, p.floor ? 1 : 0, p.from }) add(static_cast<u64>(static_cast<u32>(v)));
+            for (const int v : { static_cast<int>(p.form), p.x0, p.y0, p.x1, p.y1, p.dx, p.dy, p.over, p.sea ? 1 : 0, (p.floor ? 1 : 0) + (p.rough ? 0 : 2), p.from }) add(static_cast<u64>(static_cast<u32>(v)));
         }
         for (const auto* list : { &a_source.plugins, &a_source.archives }) {
             for (const auto& p : *list) {
@@ -759,8 +842,13 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
         }
         for (auto& [id, w] : all.worlds) if (w.shares & 1) if (const auto parent = all.worlds.find(w.parent); parent != all.worlds.end()) w.water = parent->second.water;  // with the land comes its water
         const Meshes meshes(a_source.archives, a_source.data);
+        Tones::Book  tones(meshes);
         std::set<u64> white;  // the landscape's textures that are snow
         for (const auto& [id, set] : all.landTextures) if (const auto t = all.textures.find(set); t != all.textures.end() && Has(t->second, { "snow", "glacier", "\\ice" })) white.insert(id);
+        std::unordered_map<u64, Tones::Tone> hues;  // the landscape's textures; 0: the one there is where none is given
+        for (const auto& [id, set] : all.landTextures) if (const auto t = all.textures.find(set); t != all.textures.end()) hues[id] = tones.Of(t->second);
+        hues[0] = tones.Of("landscape\\dirt02.dds");
+        if (!hues[0].there) hues[0] = { 0.30f, 0.27f, 0.23f, true };
         float       from = 0.25f;
         const float share = 0.75f / static_cast<float>(std::max<std::size_t>(a_targets.size(), 1));
         a_progress.done = from;
@@ -808,7 +896,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
             Each(jobs.size(), a_progress.stop, [&](std::size_t i) {
                 // the same whatever order the plugins' forms were met in
                 std::ranges::sort(jobs[i].refs, [](const auto& a, const auto& b) { return std::memcmp(a.ref->at, b.ref->at, sizeof(a.ref->at)) < 0; });
-                try { Work(jobs[i], meshes); } catch (const std::bad_alloc&) { broken = true; } catch (...) { jobs[i].lib.clear(), jobs[i].placed.clear(), jobs[i].missing = true; }
+                try { Work(jobs[i], meshes, tones); } catch (const std::bad_alloc&) { broken = true; } catch (...) { jobs[i].lib.clear(), jobs[i].placed.clear(), jobs[i].missing = true; }
                 a_progress.done = from + share * 0.7f * static_cast<float>(++ready) / static_cast<float>(jobs.size());
             });
             if (a_progress.stop) return fail("stopped");
@@ -822,7 +910,8 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
             constexpr float    kSea = -14000.0f;  // Skyrim's: where there is nothing
             std::vector<float> heights(points, kSea);
             Bytes              codes(points, kEmpty), snow(points), present(static_cast<std::size_t>(cw * ch));
-            struct Ground { const Lying* lies; CellAt at; const Cell* cell; Land land; std::array<u8, 1089> white; bool on = false; float low = -FLT_MAX; };
+            std::vector<float> colours(static_cast<std::size_t>(cw * ch) * kHues * kHues * 3, 0.28f);
+            struct Ground { const Lying* lies; CellAt at; const Cell* cell; Land land; std::array<u8, 1089> white; bool on = false; float low = -FLT_MAX; std::vector<float> hues; };
             std::vector<Ground> grounds;
             std::set<CellAt>    busy, city;  // on the map
             for (const auto& j : jobs) for (const auto& p : j.placed) busy.insert({ static_cast<int>(std::floor(p.row[3] / kCell)), static_cast<int>(std::floor(p.row[7] / kCell)) });
@@ -835,7 +924,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
             Each(grounds.size(), a_progress.stop, [&](std::size_t i) {
                 auto& g = grounds[i];
                 if (g.at.second < g.lies->part->from) return;
-                if (const auto it = g.lies->world->lands.find(g.at); it != g.lies->world->lands.end()) ReadLand(all, it->second, white, g.land, g.white);
+                if (const auto it = g.lies->world->lands.find(g.at); it != g.lies->world->lands.end()) ReadLand(all, it->second, white, hues, g.land, g.white, g.hues);
             });
             // the sea round a small island may be left out as flat and bare land is: the rim would go round that hole and take
             // the island with it. So there it stays, unless dry land breaks off at it
@@ -882,7 +971,12 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 const auto& land = g.land;
                 const CellAt at{ g.at.first + part.dx, g.at.second + part.dy };
                 // past a small world's rim its land goes on flat and bare: not on the map
-                const bool bare = g.cell == &nothing || (!part.floor && !busy.contains(at) && flat(g));
+                const auto idle = [&] {
+                    if (part.rough || (land.there && (static_cast<u64>(land.file) << 32) != (g.lies->id & ~0xFFFFFFFFull))) return false;
+                    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) if (busy.contains({ at.first + x, at.second + y })) return false;
+                    return true;
+                };
+                const bool bare = g.cell == &nothing || idle() || (!part.floor && !busy.contains(at) && flat(g));
                 g.on = !bare && (part.sea || land.there || busy.contains(at));
                 if (bare && isles.contains({ g.lies, g.at }) && !juts.contains({ g.lies, g.at })) {
                     g.on = true;
@@ -891,6 +985,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 if (!g.on) continue;
                 present[static_cast<std::size_t>((at.second - minY) * cw + at.first - minX)] = static_cast<u8>((city.contains(at) ? 3 : 1) | (isle.contains({ g.lies, g.at }) ? 4 : 0));  // 4: not to be lost in the rim
                 if (!land.there) continue;
+                for (int y = 0; y < kHues && !g.hues.empty(); ++y) std::copy_n(&g.hues[static_cast<std::size_t>(y * kHues * 3)], kHues * 3, &colours[(static_cast<std::size_t>((at.second - minY) * kHues + y) * static_cast<std::size_t>(cw * kHues) + static_cast<std::size_t>((at.first - minX) * kHues)) * 3]);
                 g.low = FLT_MAX;
                 float row = land.base;
                 for (int y = 0; y < 33; ++y) {
@@ -907,6 +1002,16 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                     }
                 }
             }
+            Bytes tints(static_cast<std::size_t>(cw * ch) * kHues * kHues / 2);
+            Each(static_cast<std::size_t>(ch * kHues / 4), a_progress.stop, [&](std::size_t row) {
+                const auto across = static_cast<std::size_t>(cw * kHues);
+                for (std::size_t x = 0; x < across / 4; ++x) {
+                    float of[16][3];
+                    for (std::size_t i = 0; i < 16; ++i) std::memcpy(of[i], &colours[((row * 4 + i / 4) * across + x * 4 + i % 4) * 3], 12);
+                    Squeeze(of, &tints[(row * across / 4 + x) * 8]);
+                }
+            });
+            std::vector<float>().swap(colours);
             std::vector<Lib>    lib;
             std::vector<Placed> placed;
             for (auto& j : jobs) {
@@ -988,7 +1093,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
             std::filesystem::create_directories(target.folder, ec);
             Whole things(target.folder / "world.dmt"), ground(target.folder / "world.dmw");
             {
-                const u32 h[7]{ 0x54544D44, 4, static_cast<u32>(models.size()), static_cast<u32>(which.size()), static_cast<u32>(v.size() / 3), static_cast<u32>(ix.size()), static_cast<u32>(roads.size() / 3) };
+                const u32 h[7]{ 0x54544D44, 5, static_cast<u32>(models.size()), static_cast<u32>(which.size()), static_cast<u32>(v.size() / 3), static_cast<u32>(ix.size()), static_cast<u32>(roads.size() / 3) };
                 things.file.write(reinterpret_cast<const char*>(h), sizeof(h));
                 Block(things.file, Split(models.data(), models.size(), sizeof(Header)));
                 Block(things.file, Split(v.data(), v.size(), 4));
@@ -1013,7 +1118,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 const float      unit = std::max((up - low) / 65535, 1.0f);
                 std::vector<u16> z(points);
                 for (std::size_t i = 0; i < points; ++i) z[i] = static_cast<u16>((std::clamp(heights[i], low, up) - low) / unit + 0.5f);
-                const u32   magic[2]{ 0x57574D44, 3 };
+                const u32   magic[2]{ 0x57574D44, 4 };
                 const int   box[4]{ minX, minY, cw, ch };
                 const float scale[3]{ kCell / B, low, unit };
                 ground.file.write(reinterpret_cast<const char*>(magic), 8);
@@ -1021,6 +1126,7 @@ Bytes Pack(const std::vector<u8>& s) { COMPRESSOR_HANDLE q; CreateCompressor(COM
                 ground.file.write(reinterpret_cast<const char*>(scale), 12);
                 Block(ground.file, present);
                 Block(ground.file, snow);
+                Block(ground.file, tints);
                 for (int cell = B; cell >= 4; cell /= 2) {
                     Bytes r;
                     Planes(r, z.data(), cw * cell + 1, ch * cell + 1);

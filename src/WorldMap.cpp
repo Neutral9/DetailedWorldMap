@@ -68,6 +68,9 @@ namespace WorldMap
             std::string         name;
             int                 type = 0;
             bool                known = false, cleared = false;  // been there: it can be travelled to
+            int                 own = -1;                         // crossed out by the player: 1, the line taken off: 0, neither: -1
+            float               struck = 0.0f;                    // how much of the line there is
+            bool                Struck() const { return own >= 0 ? own == 1 : cleared && Settings::Get().strike; }
         };
         // a hold's capital (RE::MARKER_TYPE: each after its castle), Raven Rock
         constexpr bool Capital(int a_type) { return (a_type >= 36 && a_type <= 52 && a_type % 2 == 0) || a_type == 54; }
@@ -129,6 +132,7 @@ namespace WorldMap
             Render::View      now, goal;
             float             vx = 0.0f, vy = 0.0f;
             Render::Look      look;
+            Render::Weather   weather;
             std::vector<Mark> marks;
             std::vector<Aim>  aims;
             Home              home;
@@ -282,7 +286,7 @@ namespace WorldMap
             std::array<bool, 4> pan{};
             std::pair<float, float> leftStick{}, rightStick{};
             bool                in = false, out = false;  // the triggers
-            bool                rightPressed = false, find = false, lands = false, back = false, toggle = false;
+            bool                rightPressed = false, find = false, lands = false, back = false, toggle = false, strike = false;
             int                 up = 0, side = 0;  // in the list, along the strip
             std::wstring        typed;
             bool                pad = false;
@@ -524,6 +528,11 @@ namespace WorldMap
         {
             const bool any = Choosing();
             map.marks.clear();
+            const auto crossed = Notes::Crossed();
+            // the places a marker stands for: they are what is cleared
+            std::unordered_set<RE::FormID> cleared;
+            for (const auto place : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::BGSLocation>())
+                if (place && place->IsCleared()) if (const auto marker = place->worldLocMarker.get()) cleared.insert(marker->GetFormID());
             std::unordered_set<RE::FormID> seen;
             const auto                     take = [&](RE::TESObjectREFR* a_ref) {
                 const auto extra = a_ref ? a_ref->extraList.GetByType<RE::ExtraMapMarker>() : nullptr;
@@ -540,7 +549,7 @@ namespace WorldMap
                     // the game tells of Skyrim's capitals from the start, of the other lands only once one is there: their chief places
                     // the same way as those, or more if asked for
                     const int  want = Settings::Get().unknown;
-                    const bool away = !AsInGame() && lies != &Making::Worlds().front(), chief = away && (Capital(static_cast<int>(type)) || (type >= Type::kDLC02MiraakTemple && static_cast<int>(type) < Markers::kGame) || (lies && lies->piece->group != 0)) && !(lies && lies->minor);
+                    const bool away = !AsInGame() && lies != &Making::Worlds().front(), chief = away && (Capital(static_cast<int>(type)) || (type >= Type::kDLC02MiraakTemple && static_cast<int>(type) < Markers::kGame) || (lies && lies->piece->group > 1)) && !(lies && lies->minor);
                     if (data->flags.any(RE::MapMarkerData::Flag::kShowAllHidden) || !(want >= 3 || (want == 2 && away) || (want == 1 && chief))) return;
                 }
                 Mark m;
@@ -554,6 +563,9 @@ namespace WorldMap
                 m.kind = Kinds::Of(m.type);
                 m.known = data->flags.any(RE::MapMarkerData::Flag::kCanTravelTo);
                 if (const auto place = a_ref->extraList.GetByType<RE::ExtraLocation>(); place && place->location) m.cleared = place->location->IsCleared();
+                m.cleared = m.cleared || cleared.contains(m.id);
+                if (const auto it = crossed.find(m.id); it != crossed.end()) m.own = it->second;
+                m.struck = m.Struck() ? 1.0f : 0.0f;
                 if (m.type > 0) map.marks.push_back(std::move(m));
             };
             // the walled cities and small worlds that lie in one of those are looked through as well: Atlas has markers there
@@ -728,7 +740,12 @@ namespace WorldMap
         void     TakeLook(Render::Look& a_look)
         {
             const auto& s = Settings::Get();
-            a_look.smooth = s.smooth, a_look.shadows = s.shadows, a_look.roads = s.roadsShown ? s.roads : 0.0f, a_look.trees = s.trees, a_look.plants = s.plants, a_look.water = s.water, a_look.sea = s.sea, a_look.materials = s.materials;
+            a_look.smooth = s.smooth, a_look.shadows = s.shadows, a_look.roads = s.roadsShown ? s.roads : 0.0f, a_look.trees = s.trees, a_look.plants = s.plants, a_look.water = s.water, a_look.sea = s.sea, a_look.materials = s.materials, a_look.colours = s.colours, a_look.moods = s.moods;
+            if (s.waterTint) {
+                constexpr int kTints[]{ 0x20405F, 0x44708C, 0x285C5E, 0x34543F, 0x4A5157, 0x14181F };
+                const int     c = s.waterTint >= 7 ? s.waterOwn : kTints[s.waterTint - 1];
+                a_look.tint[0] = static_cast<float>(c >> 16 & 255) / 255.0f, a_look.tint[1] = static_cast<float>(c >> 8 & 255) / 255.0f, a_look.tint[2] = static_cast<float>(c & 255) / 255.0f, a_look.tint[3] = 1.0f;
+            }
             const auto sky = RE::Sky::GetSingleton();
             if (!s.followSun || !sky || sky->mode.get() != RE::Sky::Mode::kFull) return;  // (inside: day)
             // towards the game's sun, never lower than 45 degrees (or all lies in the shade) nor higher than 70 (or nothing
@@ -748,8 +765,44 @@ namespace WorldMap
                 if (t.sunrise.begin < t.sunrise.end && t.sunrise.end < t.sunset.begin && t.sunset.begin < t.sunset.end) rise[0] = t.sunrise.begin / 6.0f, rise[1] = t.sunrise.end / 6.0f, set[0] = t.sunset.begin / 6.0f, set[1] = t.sunset.end / 6.0f;
             }
             const float hour = sky->currentGameHour, night = 1.0f - std::clamp(std::min((hour - rise[0]) / (rise[1] - rise[0]), (set[1] - hour) / (set[1] - set[0])), 0.0f, 1.0f);
-            std::copy(to.begin(), to.end(), a_look.sun);
-            a_look.night = night;
+            // as it stood when the map was opened, and as before if it has hardly gone on since: its shadows are drawn once
+            static std::array<float, 3> held{};
+            static float                dusk = -1.0f;
+            static std::uint64_t        seen = 0;
+            if (const bool first = std::exchange(seen, map.visit) != map.visit; first && (held[0] * to[0] + held[1] * to[1] + held[2] * to[2] < 0.9990f || std::abs(night - dusk) > 0.03f || ((night <= 0.0f || night >= 1.0f) && night != dusk))) held = to, dusk = night;
+            std::copy(held.begin(), held.end(), a_look.sun);
+            a_look.night = dusk;
+        }
+
+        // the weather over the map: the game's round the character, one passing into the next as there; elsewhere a calm one
+        void TakeWeather(Render::Weather& a_to, float a_night)
+        {
+            const auto& s = Settings::Get();
+            a_to.on = s.weather && (s.clouds || s.mist || s.rain), a_to.much = s.weatherMuch;
+            a_to.calmClouds = s.clouds ? 0.40f : 0.0f, a_to.calmMist = s.mist ? 0.35f : 0.0f;
+            a_to.clouds = a_to.calmClouds, a_to.mist = a_to.calmMist;
+            const auto sky = RE::Sky::GetSingleton();
+            if (!a_to.on || !sky || sky->mode.get() != RE::Sky::Mode::kFull || !sky->currentWeather || !map.home.there) return;  // (inside: calm everywhere)
+            a_to.here = true, a_to.x = map.home.at.x, a_to.y = map.home.at.y;
+            if (std::isfinite(sky->windSpeed)) a_to.wind = std::clamp(sky->windSpeed, 0.0f, 1.0f);
+            float      clouds = 0.0f, mist = 0.0f, rain = 0.0f, snow = 0.0f;
+            const auto add = [&](const RE::TESWeather* a_one, float a_part) {
+                if (!a_one || a_part <= 0.0f) return;
+                using Flag = RE::TESWeather::WeatherDataFlag;
+                const auto  flags = a_one->data.flags;
+                const bool  wet = flags.any(Flag::kRainy), white = flags.any(Flag::kSnow), grey = flags.any(Flag::kCloudy);
+                const float far_ = std::lerp(a_one->fogData.dayFar, a_one->fogData.nightFar, a_night);
+                // a weather one cannot see far in is a misty one
+                const float thick = far_ > 0.0f ? std::clamp((45000.0f - far_) / 35000.0f, 0.0f, 1.0f) : 0.0f;
+                clouds += a_part * (wet ? 0.75f : white ? 0.68f : grey ? 0.60f : 0.36f);
+                mist += a_part * std::max(wet ? 0.55f : white ? 0.45f : grey ? 0.45f : 0.30f, thick * 0.95f);
+                rain += wet ? a_part : 0.0f, snow += white && !wet ? a_part : 0.0f;
+            };
+            const float now = sky->lastWeather && std::isfinite(sky->currentWeatherPct) ? std::clamp(sky->currentWeatherPct, 0.0f, 1.0f) : 1.0f;
+            add(sky->currentWeather, now), add(sky->lastWeather, 1.0f - now);
+            if (s.clouds) a_to.clouds = clouds;
+            if (s.mist) a_to.mist = mist;
+            if (s.rain) a_to.rain = rain, a_to.snow = snow;
         }
 
         // ---- moving about
@@ -1324,7 +1377,8 @@ namespace WorldMap
                 }
                 {
                     const bool alters = v.range != before.range || v.yaw != before.yaw || v.tilt != before.tilt;
-                    Toward(map.rest, alters ? 0.0f : 1.0f, dt, alters ? 0.03f : 0.09f);
+                    Toward(map.rest, alters ? 0.0f : 1.0f, dt, 0.03f);  // (till then each picture is drawn whole)
+                    if (!alters && (dx != 0.0f || dy != 0.0f)) map.rest = 1.0f;
                 }
                 // where it is on its way to
                 const float range = map.goal.range;
@@ -1360,6 +1414,14 @@ namespace WorldMap
                         if (const auto head = PinHead(x, y, half); !n.going && n.in >= 0.5f && std::hypot(head.x - px, head.y - py) <= half * 1.25f) hoverNote = i, hover = hoverAim = -1;
                     }
                 }
+                if (std::exchange(input.strike, false) && hover >= 0) {  // a line through it, or off it again
+                    auto&      m = map.marks[static_cast<std::size_t>(hover)];
+                    const bool on = !m.Struck();
+                    m.own = -1;
+                    if (m.Struck() != on) m.own = on;  // (as it would be by itself: no word of the player's is needed)
+                    Notes::Cross(m.id, m.own < 0 ? std::nullopt : std::optional(on));
+                    RE::PlaySound(on ? "UIMenuOK" : "UIMenuCancel");
+                }
                 const bool click = std::exchange(input.released, false) && map.dragged < 5.0f * k, yes = std::exchange(input.yes, false), no = std::exchange(input.no, false);
                 if (question) {
                     const bool only = map.ask.what == Ask::What::kTell;
@@ -1382,7 +1444,7 @@ namespace WorldMap
                     float      after = 0.0f;
                     if (anew && map.since < 3.0f) { float x, y; v.ToScreen(m.at.x, m.at.y, m.at.z, x, y); after = 0.15f + 0.6f * std::min(std::hypot(x - w * 0.5f, y - h * 0.5f) / w, 1.0f); }
                     come(m.in, want, after, 0.09f);
-                    Toward(m.hot, i == hover ? 1.0f : 0.0f, dt, 0.05f);
+                    Toward(m.hot, i == hover ? 1.0f : 0.0f, dt, 0.05f), Toward(m.struck, m.Struck() ? 1.0f : 0.0f, dt, 0.06f);
                 }
                 for (auto& a : map.aims) come(a.in, !a.going && (a.own || !s.Off(Kinds::kQuests)), 0.35f, a.going ? 0.13f : 0.09f);
                 std::erase_if(map.notes, [](const Note& n) { return n.going && n.in <= 0.0f; });
@@ -1392,7 +1454,7 @@ namespace WorldMap
                     come(n.in, !n.going, 0.3f, 0.07f), Toward(n.hot, i == hoverNote ? 1.0f : 0.0f, dt, 0.05f);
                 }
             } else {
-                input.pressed = input.released = input.yes = input.find = input.toggle = input.lands = false;
+                input.pressed = input.released = input.yes = input.find = input.toggle = input.lands = input.strike = false;
                 input.typed.clear(), input.up = input.side = input.wheel = 0;
                 if (std::exchange(input.no, false)) Close();
             }
@@ -1406,7 +1468,7 @@ namespace WorldMap
             Render::Snap(next->now);
             next->now.x = std::lerp(map.now.x, next->now.x, map.rest), next->now.y = std::lerp(map.now.y, next->now.y, map.rest);
             next->goal = map.goal, next->vx = map.vx, next->vy = map.vy;
-            TakeLook(next->look);
+            TakeLook(next->look), TakeWeather(next->weather, next->look.night);
             next->marks = map.marks, next->aims = map.aims, next->home = map.home;
             next->notes = map.notes, next->hoverNote = hoverNote;
             next->scene = map.scene, next->waited = map.waited;
@@ -1465,8 +1527,8 @@ namespace WorldMap
             }
             else if (map.dirty) Settings::Save();
             Typing(false);
-            const auto told = Render::Told();
-            logger::info("map: closed; {} pictures so far, the last {:.1f} ms on the GPU, {:.1f}M triangles, {} calls", told.pictures, told.gpuMs, static_cast<double>(told.triangles) / 1.0e6, told.calls);
+            logger::info("map: closed, {:.0f} x {:.0f}; {}", map.now.width, map.now.height, Render::Spent());
+            Render::Recount();
             Making::Ahead(nullptr);
             if (map.picture) leftAt = { true, Shown(), standsOn ? standsOn->piece : nullptr, map.now };
             map = {};
@@ -1581,6 +1643,14 @@ namespace WorldMap
             const float z = a_r * icon.size * static_cast<float>(Markers::kCell) / static_cast<float>(Markers::kCell - 6);
             c.RoundImage(iconView, { a_at.x - z, a_at.y - z }, { a_at.x + z, a_at.y + z }, a_tint, 0.0f, { icon.u0, icon.u1 - icon.u0, 0.0f, icon.v0, 0.0f, icon.v1 - icon.v0 });
             return true;
+        }
+
+        // a line through a marker, drawn from its lower left on; a_much: how much of it, a_in: how clearly
+        void Strike(Overlay::Sprites& c, V2 a_at, float a_r, float a_much, float a_in)
+        {
+            const float d = a_r * 0.80f, x = a_at.x - d + 2.0f * d * a_much, y = a_at.y + d * 0.86f * (1.0f - 2.0f * a_much), wide = std::max(a_r * 0.20f, 2.0f);
+            const V2    from{ a_at.x - d, a_at.y + d * 0.86f }, to{ x, y };
+            c.Line(from, to, Rgb(12, 10, 9, static_cast<int>(225.0f * a_in)), wide * 2.0f), c.Line(from, to, Rgb(214, 74, 56, static_cast<int>(255.0f * a_in)), wide);
         }
 
         // the pins' colours: the plain ones, then those with a sign
@@ -1954,6 +2024,7 @@ namespace WorldMap
                 head("GPU", std::format("{:.2f} ms", card), std::format("{:.1f}%", card / whole * 100.0f), green, card / whole);
                 timed("3D picture, one redraw", gpu, 8.0f);
                 fact("   redrawn a second", std::format("{:.0f}", static_cast<float>(drawn) / second));
+                fact("   whole, the worst", std::format("{}, {:.1f} ms", t.wholes, t.wholeMost)), fact("   moved, the worst", std::format("{}, {:.1f} ms", t.strips, t.stripMost));
                 fact("   triangles / draw calls", std::format("{:.1f}M / {}", static_cast<double>(t.triangles) / 1.0e6, t.calls));
                 const auto all = held.models + held.land + held.screens + held.ahead;
                 head("Video memory", "", mb(all), brown, held.room ? static_cast<float>(static_cast<double>(all) / static_cast<double>(held.room)) : -1.0f);
@@ -2055,10 +2126,11 @@ namespace WorldMap
                         if ((m.hot > 0.0f) != (pass == 1) || m.in <= 0.0f) continue;
                         if (!at[i].on) continue;
                         const float seen = (s.iconOpacity + (1.0f - s.iconOpacity) * m.hot) * m.in, r = half * (1.0f + 0.25f * m.hot) * (0.6f + 0.4f * m.in);
-                        if (!Icon(c, m.type, m.known, { at[i].x, at[i].y }, r, Fade(0xFFFFFFFFu, seen))) {
+                        if (!Icon(c, m.type, m.known, { at[i].x, at[i].y }, r, Fade(0xFFFFFFFFu, seen * (1.0f - 0.22f * m.struck * (1.0f - m.hot))))) {
                             c.Disc({ at[i].x, at[i].y }, r * 0.7f, Fade(Rgb(15, 14, 12, 230), seen));
                             c.Ring({ at[i].x, at[i].y }, r * 0.7f, Fade(m.known ? kInk : kDim, seen), 2.0f * k);
                         }
+                        if (m.struck > 0.01f) Strike(c, { at[i].x, at[i].y }, r, m.struck, seen);
                     }
                 }
                 // the one looked for
@@ -2113,7 +2185,7 @@ namespace WorldMap
                     const std::string name = f.ask.what != Ask::What::kNone || f.pick.in > 0.3f ? "" : n ? NoteName(n->kind) : m && m->in > 0.0f ? m->name : a ? a->name : "";
                     if (!name.empty()) {
                         if (tip.name != name && tip.in > 0.35f) tip.in = 0.35f;
-                        tip.name = name, tip.under = n || !m ? "" : !m->known ? T(S::Undiscovered) : m->cleared ? T(S::Cleared) : "", tip.at = n ? n->at : m ? m->at : a->at;
+                        tip.name = name, tip.under = n || !m ? "" : !m->known ? T(S::Undiscovered) : m->cleared ? T(S::Cleared) : m->own == 1 ? T(S::Struck) : "", tip.at = n ? n->at : m ? m->at : a->at;
                     }
                     Toward(tip.in, name.empty() ? 0.0f : 1.0f, f.dt, 0.06f);
                     if (const auto p = put(tip.at); tip.in > 0.01f && p.on) {
@@ -2147,10 +2219,11 @@ namespace WorldMap
             }
             {
                 const bool local = GetModuleHandleW(L"DetailedMiniMap.dll") != nullptr;  // its local map, over this one
-                const auto text = f.pad ? std::format("A  {}      LS  {}      RS  {}      LT / RT  {}      Y  {}      R3  {}      RB  {}      ◄ ► X  {}      {}B  {}", T(S::HintSelect), T(S::HintMove), T(S::HintTurn), T(S::HintZoom), T(S::HintPlayer), T(S::HintReset), T(S::HintFind), T(S::HintKinds), f.lands.can ? std::format("LB  {}      ", T(S::HintLands)) : std::string(), T(S::HintClose)) :
-                                          std::format("{}  {}      {}  {}      {}  {}      R  {}      F  {}      {}{}M  {}", T(S::KeyLeft), T(S::HintClick), T(S::KeyRight), T(S::HintTurn),
+                const auto text = f.pad ? std::format("A  {}      L3  {}      LS  {}      RS  {}      LT / RT  {}      Y  {}      R3  {}      RB  {}      ◄ ► X  {}      {}B  {}", T(S::HintSelect), T(S::HintStrike), T(S::HintMove), T(S::HintTurn), T(S::HintZoom), T(S::HintPlayer), T(S::HintReset), T(S::HintFind), T(S::HintKinds), f.lands.can ? std::format("LB  {}      ", T(S::HintLands)) : std::string(), T(S::HintClose)) :
+                                          std::format("{}  {}      X  {}      {}  {}      {}  {}      R  {}      F  {}      {}{}M  {}", T(S::KeyLeft), T(S::HintClick), T(S::HintStrike), T(S::KeyRight), T(S::HintTurn),
                                               T(S::KeySpace), T(S::HintPlayer), T(S::HintReset), T(S::HintFind), f.lands.can ? std::format("Q  {}      ", T(S::HintLands)) : std::string(), local ? std::format("L  {}      ", T(S::HintLocal)) : std::string(), T(S::HintClose));
-                const float size = 21.0f * k;
+                float       size = 21.0f * k;
+                size *= std::min(1.0f, (w - 40.0f * k) / std::max(Fonts::Width(text, size), 1.0f));  // (all of it in one line)
                 // darker towards the bottom, with no edge of its own
                 constexpr int kSteps = 30;
                 for (int i = 0; i < kSteps; ++i) {
@@ -2201,7 +2274,7 @@ namespace WorldMap
             const auto& f = *held;
             const float k = h / 1080.0f;
             IconsUp(device, context);
-            const auto picture = f.ready ? Render::Frame(device, context, f.now, f.goal, f.vx, f.vy, f.look) : nullptr;
+            const auto picture = f.ready ? Render::Frame(device, context, f.now, f.goal, f.vx, f.vy, f.look, f.weather) : nullptr;
             static std::pair<std::uint64_t, std::uint64_t> was{};
             if (was.first != f.visit) lastPicture.Reset(), still.Reset();
             else if (was.second != f.scene && lastPicture) {
@@ -2223,7 +2296,8 @@ namespace WorldMap
             sprites.Clear();
             // what is round the lands, in that light (Shader.h: SeaAt): until there is a picture
             const auto mix = [&](float a, float b) { return static_cast<int>(a + (b - a) * std::clamp(f.look.night, 0.0f, 1.0f)); };
-            const auto paper = f.ready && !f.look.sea ? Rgb(16, 15, 14) : f.ready ? Rgb(mix(47, 27), mix(54, 44), mix(50, 73)) : Rgb(12, 11, 10);
+            const auto wet = [&](int i, float a_day, float a_night) { return static_cast<int>(std::clamp(f.look.tint[i] * std::lerp(a_day, a_night, std::clamp(f.look.night, 0.0f, 1.0f)), 0.0f, 1.0f) * 255.0f); };
+            const auto paper = f.ready && f.look.sea && f.look.tint[3] > 0.0f ? Rgb(wet(0, 1.08f, 0.62f), wet(1, 1.0f, 0.82f), wet(2, 0.86f, 1.24f)) : f.ready && !f.look.sea ? Rgb(16, 15, 14) : f.ready ? Rgb(mix(47, 27), mix(54, 44), mix(50, 73)) : Rgb(12, 11, 10);
             sprites.Fill({ 0.0f, 0.0f }, { w, h }, paper);
             if (picture) sprites.ImageQuad(picture, { 0.0f, 0.0f }, { w, 0.0f }, { w, h }, { 0.0f, h }, 0xFFFFFFFFu);
             if (!picture || f.opened < 0.05f) first = Clock::now();
@@ -2453,6 +2527,7 @@ namespace WorldMap
                     if (device == RE::INPUT_DEVICE::kMouse) {
                         if (id == 0) input.left = held, input.pressed = input.pressed || down, input.released = input.released || button->IsUp();
                         else if (id == 1) input.right = held, input.rightPressed = input.rightPressed || down;
+                        else if (id == 2) input.strike = input.strike || down;
                         else if (id == 8 && down) ++input.wheel;
                         else if (id == 9 && down) --input.wheel;
                     } else if (device == RE::INPUT_DEVICE::kKeyboard && map.find.open) {
@@ -2472,6 +2547,7 @@ namespace WorldMap
                         switch (id) {
                         case 16: input.lands = input.lands || down; break;  // Q
                         case 33: input.find = input.find || down; break;  // F
+                        case 45: input.strike = input.strike || down; break;  // X
                         case 17: case 200: input.pan[0] = held; break;  // W, up
                         case 30: case 203: input.pan[1] = held; break;
                         case 31: case 208: input.pan[2] = held; break;
@@ -2491,6 +2567,7 @@ namespace WorldMap
                         case 0x1000: input.yes = input.yes || down; break;
                         case 0x2000: input.no = input.no || down; break;
                         case 0x8000: input.self = input.self || down; break;
+                        case 0x0040: input.strike = input.strike || down; break;  // the left stick pressed
                         case 0x0080: input.reset = input.reset || down; break;  // the right stick pressed
                         case 0x0200: input.find = input.find || down; break;    // RB
                         case 0x0100: input.lands = input.lands || down; break;  // LB
